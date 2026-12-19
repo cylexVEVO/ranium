@@ -34,7 +34,32 @@ Endpoint monitoring and patch management, in the spirit of Tanium: a central ser
 - `cmd/ranium-agent`: a static binary with no runtime dependencies. It installs itself as a systemd unit, an OpenRC service on Alpine, or a Windows Service.
 - `internal/agent/pkgmgr`: the `apt`, `dnf`, `apk` and `windows` backends. Windows drives the Windows Update Agent COM API through PowerShell, so it needs no extra modules.
 
-## Quick start
+## Install the server
+
+On a Linux host with systemd or OpenRC, as root:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/cylexVEVO/ranium/main/install.sh | sudo sh
+```
+
+The script downloads the latest GitHub release and checks it against `SHA256SUMS`, then installs:
+
+- `ranium-server` to `/usr/local/bin`
+- the agent binaries to `/usr/local/share/ranium/agents`
+- the `ranium-server` service, running as a `ranium` system user, with data in `/var/lib/ranium`
+
+Settings are in `/etc/ranium/server.env`. On a first install the script prints the generated admin password. Running it again upgrades in place.
+
+| Option | Effect |
+|---|---|
+| `--version v1.2.3` | install a specific release instead of the latest |
+| `--listen :8443`, `--public-url https://…` | initial settings (first install only) |
+| `--no-service` | install files only (containers, custom supervisors) |
+| `--uninstall [--purge]` | remove it; `--purge` also deletes data and config |
+
+Pass options after `sh -s --`, for example `... | sudo sh -s -- --version v0.1.0`.
+
+### From source
 
 Requires Go 1.26+.
 
@@ -42,6 +67,8 @@ Requires Go 1.26+.
 make all                      # dist/ranium-server + agents for linux/windows × amd64/arm64
 ./dist/ranium-server --agents-dir dist --data data
 ```
+
+## Enroll endpoints
 
 On first start the server prints a generated `admin` password, or you can set one with `--admin-password` / `RANIUM_ADMIN_PASSWORD`. Open http://localhost:8080, go to **Settings** and copy an install command:
 
@@ -90,5 +117,13 @@ Or install manually: `ranium-agent install --server URL --enroll-token TOKEN`. O
 ## Development
 
 ```sh
-make test   # go vet (linux + windows) and unit tests (package-manager output parsers, collector)
+make test     # go vet (linux + windows) and unit tests (package-manager output parsers, collector)
+make release  # dist/: linux servers, all four agents and SHA256SUMS
 ```
+
+The GitHub Actions workflow (`.github/workflows/build.yml`) runs on every push and pull request:
+
+- It runs the tests on Linux and Windows and shellchecks `install.sh`.
+- It builds every target and uploads the binaries as a workflow artifact.
+
+Pushing a tag such as `v0.1.0` also publishes a GitHub release with the binaries, `SHA256SUMS` and `install.sh`. Tags with a hyphen (`v0.2.0-rc1`) become pre-releases. The installer's default "latest" ignores pre-releases.

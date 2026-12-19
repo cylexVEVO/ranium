@@ -3,7 +3,7 @@ LDFLAGS := -s -w -X ranium/internal/agent.Version=$(VERSION)
 GO ?= go
 export CGO_ENABLED := 0
 
-.PHONY: all server agents test run clean
+.PHONY: all server agents release test run clean
 
 all: server agents
 
@@ -16,6 +16,12 @@ agents:
 	GOOS=linux   GOARCH=arm64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o dist/ranium-agent-linux-arm64 ./cmd/ranium-agent
 	GOOS=windows GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o dist/ranium-agent-windows-amd64.exe ./cmd/ranium-agent
 	GOOS=windows GOARCH=arm64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o dist/ranium-agent-windows-arm64.exe ./cmd/ranium-agent
+
+# Everything a GitHub release ships: Linux servers, all agents and SHA256SUMS.
+release: agents
+	GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o dist/ranium-server-linux-amd64 ./cmd/ranium-server
+	GOOS=linux GOARCH=arm64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o dist/ranium-server-linux-arm64 ./cmd/ranium-server
+	cd dist && sha256sum ranium-server-linux-* ranium-agent-* > SHA256SUMS
 
 test:
 	$(GO) vet ./... && GOOS=windows $(GO) vet ./... && $(GO) test ./...
