@@ -90,6 +90,13 @@ func run(ctx context.Context, log io.Writer, env []string, name string, args ...
 	return err
 }
 
+// runCapture is run, but also returns the combined output for parsing.
+func runCapture(ctx context.Context, log io.Writer, env []string, name string, args ...string) (string, error) {
+	var buf bytes.Buffer
+	err := run(ctx, io.MultiWriter(log, &buf), env, name, args...)
+	return buf.String(), err
+}
+
 // output executes a command and returns its stdout. The exit code is
 // returned separately so callers can treat non-zero codes as data.
 func output(ctx context.Context, env []string, name string, args ...string) (string, int, error) {
