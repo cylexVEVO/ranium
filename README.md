@@ -20,6 +20,9 @@ Endpoint monitoring and patch management, in the spirit of Tanium: a central ser
   - Endpoints with nothing to install are skipped.
   - apt never removes packages during a deployment. Packages that apt keeps back are upgraded on their own when that is safe. Otherwise the job fails and says why, for example that the upgrade would remove another package or that the package is held.
 - **Agent updates:** endpoints whose agent differs from the build the server distributes are flagged. Update them from the endpoint list, an endpoint's page, or Settings. Each agent downloads the new build from the server, checks its SHA-256 and that it starts, replaces itself and restarts.
+  - Bulk updates can roll out **in waves** of N endpoints. The next wave starts only when every agent in the current one has checked back in reporting the new build.
+  - An agent that isn't back on the new build within 5 minutes counts as a failure, and reaching the failure limit you set halts the rollout, leaving the remaining endpoints on their current agent.
+  - Offline endpoints wait for a later wave rather than stalling the rollout.
 - **Actions:** every deployment, scan and reboot is tracked per endpoint, with live streaming output, status, cancel, and expiry for endpoints that stay offline.
 - **Fast dispatch:** agents long-poll the server, so jobs start within a second without opening any inbound port on the endpoint.
 

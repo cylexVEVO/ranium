@@ -93,6 +93,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // RunHousekeeping expires stale jobs and prunes history until ctx ends.
 func (s *Server) RunHousekeeping(ctx context.Context) {
+	go s.runRollouts(ctx)
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
 	for {

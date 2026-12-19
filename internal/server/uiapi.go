@@ -446,13 +446,13 @@ func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
 	case proto.JobScan:
 		label = "Scan for updates"
 		for _, e := range targets {
-			jobs = append(jobs, JobSpec{e.ID, struct{}{}})
+			jobs = append(jobs, JobSpec{EndpointID: e.ID, Params: struct{}{}})
 		}
 		params = struct{}{}
 	case proto.JobReboot:
 		label = "Reboot"
 		for _, e := range targets {
-			jobs = append(jobs, JobSpec{e.ID, struct{}{}})
+			jobs = append(jobs, JobSpec{EndpointID: e.ID, Params: struct{}{}})
 		}
 		params = struct{}{}
 	case proto.JobSensor:
@@ -479,7 +479,7 @@ func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
 			label += fmt.Sprintf(" %q", p.Arg)
 		}
 		for _, e := range targets {
-			jobs = append(jobs, JobSpec{e.ID, p})
+			jobs = append(jobs, JobSpec{EndpointID: e.ID, Params: p})
 		}
 		params = p
 	case proto.JobPatch:
@@ -506,7 +506,7 @@ func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
 					skipped++
 					continue
 				}
-				jobs = append(jobs, JobSpec{e.ID, p})
+				jobs = append(jobs, JobSpec{EndpointID: e.ID, Params: p})
 			}
 		case proto.PatchSelected:
 			if len(p.Packages) == 0 {
@@ -529,7 +529,7 @@ func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
 					skipped++
 					continue
 				}
-				jobs = append(jobs, JobSpec{e.ID, proto.PatchParams{Mode: p.Mode, Packages: ids, Reboot: p.Reboot}})
+				jobs = append(jobs, JobSpec{EndpointID: e.ID, Params: proto.PatchParams{Mode: p.Mode, Packages: ids, Reboot: p.Reboot}})
 			}
 			label = fmt.Sprintf("Install %d selected update(s)", len(p.Packages))
 			if len(p.Packages) <= 3 {
@@ -556,7 +556,7 @@ func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
 			case e.Info.AgentSHA256 == b.SHA256:
 				skipped++ // already runs this build
 			default:
-				jobs = append(jobs, JobSpec{e.ID, proto.UpdateAgentParams{File: b.Name, SHA256: b.SHA256}})
+				jobs = append(jobs, JobSpec{EndpointID: e.ID, Params: proto.UpdateAgentParams{File: b.Name, SHA256: b.SHA256}})
 			}
 		}
 		if len(jobs) == 0 && missing > 0 {
@@ -564,6 +564,26 @@ func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		params = struct{}{}
+		var p struct {
+			Rollout *proto.RolloutParams `json:"rollout"`
+		}
+		if len(req.Params) > 0 && json.Unmarshal(req.Params, &p) != nil {
+			httpError(w, http.StatusBadRequest, "invalid params")
+			return
+		}
+		// Waves only make sense when there is more than one wave.
+		if ro := p.Rollout; ro != nil && ro.BatchSize >= 1 && ro.BatchSize < len(jobs) {
+			ro.MaxFailures = min(max(ro.MaxFailures, 1), len(jobs))
+			for i := range jobs {
+				jobs[i].Pending = true // the rollout loop releases them in waves
+			}
+			params = map[string]any{"rollout": ro}
+			label = fmt.Sprintf("Update agent (waves of %d)", ro.BatchSize)
+			expires = 7 * 24 * 60
+			if req.ExpiresMinutes > 0 {
+				expires = min(req.ExpiresMinutes, 30*24*60)
+			}
+		}
 	default:
 		httpError(w, http.StatusBadRequest, "unknown action kind")
 		return
@@ -590,7 +610,20 @@ func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, j := range jobs {
-		s.hub.notify(j.EndpointID)
+		if !j.Pending {
+			s.hub.notify(j.EndpointID)
+		}
+	}
+	if _, ok := rolloutOf(a.Params); ok && a.NotBefore <= time.Now().Unix() {
+		// Start the first wave now rather than on the next tick.
+		if woken, err := s.st.AdvanceRollout(a.ID, s.onlineAfter()); err == nil {
+			for _, ep := range woken {
+				s.hub.notify(ep)
+			}
+			if fresh, err := s.st.Action(a.ID); err == nil {
+				a.Note = fresh.Note
+			}
+		}
 	}
 	writeJSON(w, map[string]any{"action": a, "skipped": skipped})
 }

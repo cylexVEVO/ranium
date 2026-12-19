@@ -178,6 +178,7 @@ td.check, th.check { width: 34px; padding-right: 0; }
 .progress .p-failed { background: var(--critical); }
 .progress .p-running { background: var(--accent); }
 .progress .p-queued { background: var(--neutral); }
+.progress .p-pending { background: repeating-linear-gradient(135deg, var(--neutral) 0 4px, transparent 4px 8px); opacity: .6; }
 
 /* lists */
 .rank { display: flex; flex-direction: column; gap: 9px; }

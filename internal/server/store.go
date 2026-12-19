@@ -82,7 +82,32 @@ func OpenStore(path string) (*Store, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
+	if err := addColumn(db, "actions", "note", `TEXT NOT NULL DEFAULT ''`); err != nil {
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
 	return &Store{db: db}, nil
+}
+
+// addColumn adds a column to an existing table if it is missing (databases
+// created by older versions).
+func addColumn(db *sql.DB, table, col, def string) error {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		if name == col {
+			return nil
+		}
+	}
+	rows.Close()
+	_, err = db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + col + ` ` + def)
+	return err
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -350,6 +375,7 @@ type Action struct {
 	CreatedAt int64           `json:"created_at"`
 	NotBefore int64           `json:"not_before"`
 	ExpiresAt int64           `json:"expires_at"`
+	Note      string          `json:"note,omitempty"` // e.g. why a rollout halted
 	Counts    map[string]int  `json:"counts"`
 	Total     int             `json:"total"`
 }
@@ -357,6 +383,7 @@ type Action struct {
 type JobSpec struct {
 	EndpointID string
 	Params     any
+	Pending    bool // held back for a later rollout wave
 }
 
 func (s *Store) CreateAction(a *Action, jobs []JobSpec) error {
@@ -372,19 +399,24 @@ func (s *Store) CreateAction(a *Action, jobs []JobSpec) error {
 		return err
 	}
 	a.ID, _ = res.LastInsertId()
+	a.Counts = map[string]int{}
 	for _, j := range jobs {
+		st := proto.StatusQueued
+		if j.Pending {
+			st = proto.StatusPending
+		}
 		if _, err := tx.Exec(`INSERT INTO jobs(action_id,endpoint_id,params,status,created_at) VALUES(?,?,?,?,?)`,
-			a.ID, j.EndpointID, mustJSON(j.Params), proto.StatusQueued, a.CreatedAt); err != nil {
+			a.ID, j.EndpointID, mustJSON(j.Params), st, a.CreatedAt); err != nil {
 			return err
 		}
+		a.Counts[st]++
 	}
 	a.Total = len(jobs)
-	a.Counts = map[string]int{proto.StatusQueued: len(jobs)}
 	return tx.Commit()
 }
 
 func (s *Store) Actions(limit int, kind string) ([]*Action, error) {
-	q := `SELECT id,kind,name,params,target,created_by,created_at,not_before,expires_at FROM actions`
+	q := `SELECT id,kind,name,params,target,created_by,created_at,not_before,expires_at,note FROM actions`
 	args := []any{}
 	if kind != "" {
 		q += ` WHERE kind=?`
@@ -403,7 +435,7 @@ func (s *Store) Actions(limit int, kind string) ([]*Action, error) {
 	for rows.Next() {
 		a := &Action{Counts: map[string]int{}}
 		var params string
-		if err := rows.Scan(&a.ID, &a.Kind, &a.Name, &params, &a.Target, &a.CreatedBy, &a.CreatedAt, &a.NotBefore, &a.ExpiresAt); err != nil {
+		if err := rows.Scan(&a.ID, &a.Kind, &a.Name, &params, &a.Target, &a.CreatedBy, &a.CreatedAt, &a.NotBefore, &a.ExpiresAt, &a.Note); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -438,8 +470,8 @@ func (s *Store) Actions(limit int, kind string) ([]*Action, error) {
 func (s *Store) Action(id int64) (*Action, error) {
 	a := &Action{Counts: map[string]int{}}
 	var params string
-	err := s.db.QueryRow(`SELECT id,kind,name,params,target,created_by,created_at,not_before,expires_at FROM actions WHERE id=?`, id).
-		Scan(&a.ID, &a.Kind, &a.Name, &params, &a.Target, &a.CreatedBy, &a.CreatedAt, &a.NotBefore, &a.ExpiresAt)
+	err := s.db.QueryRow(`SELECT id,kind,name,params,target,created_by,created_at,not_before,expires_at,note FROM actions WHERE id=?`, id).
+		Scan(&a.ID, &a.Kind, &a.Name, &params, &a.Target, &a.CreatedBy, &a.CreatedAt, &a.NotBefore, &a.ExpiresAt, &a.Note)
 	if err != nil {
 		return nil, err
 	}
@@ -570,7 +602,7 @@ func (s *Store) JobResult(endpointID string, jobID int64, r proto.JobResult) err
 }
 
 func (s *Store) CancelAction(id int64) (int64, error) {
-	res, err := s.db.Exec(`UPDATE jobs SET status='cancelled', finished_at=? WHERE action_id=? AND status='queued'`, now(), id)
+	res, err := s.db.Exec(`UPDATE jobs SET status='cancelled', finished_at=? WHERE action_id=? AND status IN ('queued','pending')`, now(), id)
 	if err != nil {
 		return 0, err
 	}
@@ -584,7 +616,7 @@ func (s *Store) Housekeep(metricRetention time.Duration) error {
 		q    string
 		args []any
 	}{
-		{`UPDATE jobs SET status='expired', finished_at=? WHERE status='queued' AND action_id IN (SELECT id FROM actions WHERE expires_at<=?)`, []any{t, t}},
+		{`UPDATE jobs SET status='expired', finished_at=? WHERE status IN ('queued','pending') AND action_id IN (SELECT id FROM actions WHERE expires_at<=?)`, []any{t, t}},
 		// A job still running long after dispatch means the agent died mid-job.
 		{`UPDATE jobs SET status='failed', finished_at=?, output=output || char(10) || '[server] no result received; timed out' WHERE status='running' AND started_at<? AND action_id IN (SELECT id FROM actions WHERE kind='sensor')`, []any{t, t - 900}},
 		{`UPDATE jobs SET status='failed', finished_at=?, output=output || char(10) || '[server] no result received; timed out' WHERE status='running' AND started_at<?`, []any{t, t - 4*3600}},

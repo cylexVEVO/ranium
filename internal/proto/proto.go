@@ -15,6 +15,7 @@ const (
 
 // Job statuses.
 const (
+	StatusPending   = "pending" // waiting for its rollout wave
 	StatusQueued    = "queued"
 	StatusRunning   = "running"
 	StatusSucceeded = "succeeded"
@@ -131,6 +132,12 @@ type PollResponse struct {
 	Jobs []Job `json:"jobs"`
 	// LiveProcesses asks the agent to start streaming process snapshots.
 	LiveProcesses bool `json:"live_processes,omitempty"`
+}
+
+// RolloutParams makes an agent update proceed in waves (action params).
+type RolloutParams struct {
+	BatchSize   int `json:"batch_size"`
+	MaxFailures int `json:"max_failures"`
 }
 
 // UpdateAgentParams names the binary to download from /download/<File>.

@@ -81,13 +81,14 @@ function sevBadge(sev, security) {
   return parts.join(' ');
 }
 
-const STATUS_ICO = { succeeded: '✓', failed: '✕', running: '<span class="spin">◠</span>', queued: '…', cancelled: '–', expired: '⏱' };
-const statusPill = (s) => `<span class="status ${esc(s)}"><span class="ico">${STATUS_ICO[s] || ''}</span>${esc(titleCase(s))}</span>`;
+const STATUS_ICO = { succeeded: '✓', failed: '✕', running: '<span class="spin">◠</span>', queued: '…', pending: '◷', cancelled: '–', expired: '⏱' };
+const STATUS_LABEL = { pending: 'Waiting' }; // pending = held for a later rollout wave
+const statusPill = (s) => `<span class="status ${esc(s)}"><span class="ico">${STATUS_ICO[s] || ''}</span>${esc(STATUS_LABEL[s] || titleCase(s))}</span>`;
 
 function progressBar(counts = {}, total = 0) {
   if (!total) return '<div class="progress"></div>';
   const seg = (k) => (counts[k] ? `<i class="p-${k}" style="width:${(counts[k] / total) * 100}%" title="${counts[k]} ${k}"></i>` : '');
-  return `<div class="progress">${seg('succeeded')}${seg('failed')}${seg('running')}${seg('queued')}</div>`;
+  return `<div class="progress">${seg('succeeded')}${seg('failed')}${seg('running')}${seg('queued')}${seg('pending')}</div>`;
 }
 function progressText(a) {
   const c = a.counts || {};
@@ -96,6 +97,7 @@ function progressText(a) {
   if (c.failed) bits.push(`${c.failed} failed`);
   if (c.running) bits.push(`${c.running} running`);
   if (c.queued) bits.push(`${c.queued} queued`);
+  if (c.pending) bits.push(`${c.pending} waiting`);
   if (c.expired) bits.push(`${c.expired} expired`);
   if (c.cancelled) bits.push(`${c.cancelled} cancelled`);
   return bits.join(' · ');
@@ -216,6 +218,45 @@ function patchModal({ target, endpointIds, filter, packages, count }) {
           scheduled_at: when ? Math.floor(new Date(when).getTime() / 1000) : 0,
           params: { mode, reboot: $('select[name=reboot]', el).value, packages: selected ? packages.map((p) => p.id) : undefined },
         });
+        if (a) { close(); location.hash = `#/actions/${a.id}`; }
+      });
+    },
+  });
+}
+
+// Agent updates for several endpoints can roll out in waves: the server
+// releases the next wave only when the previous one is back on the new build,
+// and halts the rollout after too many failures.
+function agentUpdateModal({ target, endpointIds, filter, count }) {
+  const batch = Math.min(10, Math.max(1, Math.ceil(count / 10)));
+  modal({
+    title: 'Update agents',
+    body: `
+      <div class="muted">Target: <strong style="color:var(--text)">${esc(target)}</strong> <span class="faint">(${count} endpoint${count === 1 ? '' : 's'} to update)</span></div>
+      <p class="muted" style="margin:0">Each agent downloads the build this server distributes, verifies its SHA-256 and that it starts, replaces itself and restarts. Endpoints already on that build are skipped.</p>
+      <div><h3>How</h3><div class="radio-cards">
+        <label class="radio-card"><input type="radio" name="mode" value="waves" ${count > 3 ? 'checked' : ''}><div>In waves<small>Update a few endpoints at a time. The next wave starts once every agent in the current one has checked back in on the new build; offline endpoints wait for a later wave.</small></div></label>
+        <label class="radio-card"><input type="radio" name="mode" value="all" ${count > 3 ? '' : 'checked'}><div>All at once<small>Every endpoint updates as soon as it receives the job.</small></div></label>
+      </div></div>
+      <div class="grid g2" id="au-waves">
+        <label>Endpoints per wave<input type="number" name="batch" min="1" max="${Math.max(1, count)}" value="${batch}"><span class="faint" style="font-weight:400" id="au-n"></span></label>
+        <label>Halt after this many failures<input type="number" name="fails" min="1" value="1"><span class="faint" style="font-weight:400">Remaining endpoints are left on their current agent</span></label>
+      </div>
+      <div class="form-error"></div>`,
+    foot: '<button class="btn" data-close type="button">Cancel</button><button class="btn btn-primary" data-go type="button">Start update</button>',
+    onMount: (el, close) => {
+      const sync = () => {
+        const waves = $('input[name=mode]:checked', el).value === 'waves';
+        $('#au-waves').hidden = !waves;
+        const b = Math.max(1, +$('input[name=batch]', el).value || 1);
+        $('#au-n').textContent = `${Math.ceil(count / b)} wave${Math.ceil(count / b) === 1 ? '' : 's'}`;
+      };
+      el.addEventListener('input', sync);
+      sync();
+      $('[data-go]', el).addEventListener('click', async () => {
+        const waves = $('input[name=mode]:checked', el).value === 'waves';
+        const params = waves ? { rollout: { batch_size: Math.max(1, +$('input[name=batch]', el).value || 1), max_failures: Math.max(1, +$('input[name=fails]', el).value || 1) } } : {};
+        const a = await createAction({ kind: 'update_agent', endpoint_ids: endpointIds, filter, params });
         if (a) { close(); location.hash = `#/actions/${a.id}`; }
       });
     },
@@ -499,7 +540,12 @@ function viewEndpoints(el) {
     const eps = st.list.filter((x) => st.selected.has(x.id));
     const label = `${ids.length} endpoint${ids.length === 1 ? '' : 's'}`;
     if (act === 'clear') { st.selected.clear(); render(); }
-    if (act === 'scan' || act === 'reboot' || act === 'update_agent') { if (await simpleAction(act, ids, label)) load(); }
+    if (act === 'scan' || act === 'reboot') { if (await simpleAction(act, ids, label)) load(); }
+    if (act === 'update_agent') {
+      const n = eps.filter((x) => x.agent_update_available).length;
+      if (!n) toast('The selected agents are already up to date', '');
+      else agentUpdateModal({ target: `${label} selected`, endpointIds: ids, count: n });
+    }
     if (act === 'patch') patchModal({ target: `${label} selected`, endpointIds: ids, count: ids.length });
     if (act === 'tag') tagsModal(eps, load);
     if (act === 'ask') { handoff.questionTargets = eps.map((x) => ({ id: x.id, hostname: x.hostname })); location.hash = '#/interact'; }
@@ -972,11 +1018,11 @@ function viewAction(el, id) {
     if (!mounted) {
       el.innerHTML = `<div class="crumb"><a href="#/actions">Actions</a> / #${a.id}</div>
         <div class="page-head"><h1>${esc(a.name)}</h1><span class="tag">${esc(KIND_LABEL[a.kind] || a.kind)}</span><span class="spacer"></span>
-          <button class="btn btn-danger" id="a-cancel" type="button">Cancel queued jobs</button></div>
+          <button class="btn btn-danger" id="a-cancel" type="button">Cancel remaining jobs</button></div>
         <div class="grid g3" style="margin-bottom:16px">
           <div class="card"><h2>Details</h2><dl class="kv" id="a-kv"></dl></div>
           <div class="card" style="grid-column:span 2"><h2>Progress</h2><div id="a-prog"></div></div></div>
-        <div class="toolbar"><div class="seg" id="a-filter">${['', 'failed', 'running', 'queued', 'succeeded'].map((s) => `<button type="button" data-f="${s}" class="${s === filter ? 'on' : ''}">${s ? titleCase(s) : 'All'}</button>`).join('')}</div></div>
+        <div class="toolbar"><div class="seg" id="a-filter">${['', 'failed', 'running', 'queued', ...(a.params?.rollout ? ['pending'] : []), 'succeeded'].map((s) => `<button type="button" data-f="${s}" class="${s === filter ? 'on' : ''}">${s ? esc(STATUS_LABEL[s] || titleCase(s)) : 'All'}</button>`).join('')}</div></div>
         <div class="table-wrap"><table><thead><tr><th>Endpoint</th><th>Status</th><th>Started</th><th>Finished</th><th></th></tr></thead><tbody id="a-jobs"></tbody></table></div>`;
       mounted = true;
       $('#a-cancel').addEventListener('click', async () => {
@@ -1001,11 +1047,22 @@ function viewAction(el, id) {
       details.push(['Reboot', (p.reboot || 'never').replace('_', ' ')]);
       if (p.packages?.length) details.push(['Updates', p.packages.join(', ')]);
     }
+    const ro = p.rollout;
+    if (ro) details.push(['Rollout', `Waves of ${ro.batch_size}, halt after ${ro.max_failures} failure${ro.max_failures === 1 ? '' : 's'}`]);
     $('#a-kv').innerHTML = details.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('');
     const c = a.counts;
-    $('#a-prog').innerHTML = `${progressBar(c, a.total)}
-      <div class="stat-row" style="margin-top:16px">${['succeeded', 'failed', 'running', 'queued', 'expired', 'cancelled'].map((s) => `<div class="stat"><div class="label">${statusPill(s)}</div><div class="value">${c[s] || 0}</div></div>`).join('')}</div>`;
-    $('#a-cancel').hidden = !c.queued;
+    let wave = '';
+    if (ro) {
+      const waves = Math.ceil(a.total / ro.batch_size);
+      const released = a.total - (c.pending || 0) - (a.note ? (c.cancelled || 0) : 0);
+      const active = (c.queued || 0) + (c.running || 0);
+      wave = a.note ? '' : (c.pending || active)
+        ? `<div class="muted" style="margin-top:10px">Wave ${Math.max(1, Math.ceil(released / ro.batch_size))} of ${waves}${c.pending ? ` · ${c.pending} endpoint${c.pending === 1 ? '' : 's'} waiting for a later wave` : ''}. The next wave starts when this one is back on the new build.</div>`
+        : '<div class="muted" style="margin-top:10px">Rollout complete.</div>';
+    }
+    $('#a-prog').innerHTML = `${a.note ? `<div class="callout" style="margin-bottom:12px"><strong>${esc(a.note)}</strong> Check the failed jobs' output, then start a new update for the remaining endpoints.</div>` : ''}${progressBar(c, a.total)}${wave}
+      <div class="stat-row" style="margin-top:16px">${['succeeded', 'failed', 'running', 'queued', ...(ro ? ['pending'] : []), 'expired', 'cancelled'].map((s) => `<div class="stat"><div class="label">${statusPill(s)}</div><div class="value">${c[s] || 0}</div></div>`).join('')}</div>`;
+    $('#a-cancel').hidden = !c.queued && !c.pending;
     lastJobs = jobs;
     drawJobs(jobs);
   }, 3000);
@@ -1048,11 +1105,7 @@ function viewSettings(el) {
           <button class="btn btn-primary" type="submit">Update password</button>
         </form><div class="form-error" id="s-pw-err"></div>
       </div>`;
-    $('#s-upd-agents')?.addEventListener('click', async () => {
-      if (!(await confirmModal('Update agents', `Update the agent on ${s.outdated_agents} endpoint(s)? Each downloads the new build from this server, verifies it, and restarts. Offline endpoints pick the update up within 24 hours of coming back.`, 'Update agents'))) return;
-      const a = await createAction({ kind: 'update_agent', filter: {} });
-      if (a) location.hash = `#/actions/${a.id}`;
-    });
+    $('#s-upd-agents')?.addEventListener('click', () => agentUpdateModal({ target: 'All endpoints', filter: {}, count: s.outdated_agents }));
     $('#s-rotate').addEventListener('click', async () => {
       if (!(await confirmModal('Rotate enrollment token', 'Installers using the current token will stop working.', 'Rotate', true))) return;
       draw(await post('/api/settings/rotate-enroll-token'));
