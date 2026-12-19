@@ -1,0 +1,200 @@
+// Package proto defines the wire types shared by the Ranium server and agent.
+package proto
+
+import "encoding/json"
+
+// Job types understood by the agent.
+const (
+	JobScan   = "scan"   // refresh package metadata and report available updates
+	JobPatch  = "patch"  // install updates
+	JobReboot = "reboot" // reboot the endpoint
+	JobSensor = "sensor" // answer a question (run a sensor) and return rows
+)
+
+// Job statuses.
+const (
+	StatusQueued    = "queued"
+	StatusRunning   = "running"
+	StatusSucceeded = "succeeded"
+	StatusFailed    = "failed"
+	StatusCancelled = "cancelled"
+	StatusExpired   = "expired"
+)
+
+type EnrollRequest struct {
+	EnrollToken string `json:"enroll_token"`
+	MachineID   string `json:"machine_id"`
+	Hostname    string `json:"hostname"`
+}
+
+type EnrollResponse struct {
+	EndpointID string `json:"endpoint_id"`
+	Token      string `json:"token"`
+}
+
+// SystemInfo is the slowly-changing identity/inventory of an endpoint.
+type SystemInfo struct {
+	Hostname        string   `json:"hostname"`
+	OS              string   `json:"os"`               // windows | linux
+	Platform        string   `json:"platform"`         // ubuntu, alpine, fedora, Microsoft Windows 11 Pro ...
+	PlatformFamily  string   `json:"platform_family"`  // debian, rhel, alpine, Standalone Workstation ...
+	PlatformVersion string   `json:"platform_version"` // 24.04, 3.20.1, 10.0.22631 ...
+	KernelVersion   string   `json:"kernel_version"`
+	Arch            string   `json:"arch"`
+	PkgManager      string   `json:"pkg_manager"` // apt | dnf | apk | windows | none
+	AgentVersion    string   `json:"agent_version"`
+	CPUModel        string   `json:"cpu_model"`
+	CPUCores        int      `json:"cpu_cores"`
+	MemTotal        uint64   `json:"mem_total"`
+	BootTime        int64    `json:"boot_time"`
+	IPs             []string `json:"ips"`
+}
+
+type DiskUsage struct {
+	Mount   string  `json:"mount"`
+	FSType  string  `json:"fstype"`
+	Total   uint64  `json:"total"`
+	Used    uint64  `json:"used"`
+	Percent float64 `json:"percent"`
+}
+
+// Metrics is a point-in-time sample of resource usage.
+type Metrics struct {
+	TS          int64       `json:"ts"`
+	CPUPercent  float64     `json:"cpu_percent"`
+	MemUsed     uint64      `json:"mem_used"`
+	MemTotal    uint64      `json:"mem_total"`
+	MemPercent  float64     `json:"mem_percent"`
+	SwapPercent float64     `json:"swap_percent"`
+	Load1       float64     `json:"load1"`
+	Load5       float64     `json:"load5"`
+	Load15      float64     `json:"load15"`
+	Disks       []DiskUsage `json:"disks"`
+	NetRxBps    float64     `json:"net_rx_bps"`
+	NetTxBps    float64     `json:"net_tx_bps"`
+	Procs       int         `json:"procs"`
+	Uptime      uint64      `json:"uptime"`
+}
+
+// MaxDiskPercent returns the fullest filesystem's usage.
+func (m Metrics) MaxDiskPercent() float64 {
+	var max float64
+	for _, d := range m.Disks {
+		if d.Percent > max {
+			max = d.Percent
+		}
+	}
+	return max
+}
+
+type CheckinRequest struct {
+	Info    SystemInfo `json:"info"`
+	Metrics Metrics    `json:"metrics"`
+}
+
+type CheckinResponse struct {
+	CheckinInterval int `json:"checkin_interval"` // seconds
+}
+
+// Update is a single available software update.
+type Update struct {
+	ID             string `json:"id"` // package name, or Windows Update ID
+	Name           string `json:"name"`
+	Title          string `json:"title,omitempty"`
+	CurrentVersion string `json:"current_version,omitempty"`
+	NewVersion     string `json:"new_version,omitempty"`
+	Arch           string `json:"arch,omitempty"`
+	Repo           string `json:"repo,omitempty"`
+	Severity       string `json:"severity"` // critical | important | moderate | low | unknown
+	Security       bool   `json:"security"`
+	KB             string `json:"kb,omitempty"`
+	SizeBytes      int64  `json:"size_bytes,omitempty"`
+}
+
+type InventoryReport struct {
+	Updates        []Update `json:"updates"`
+	RebootRequired bool     `json:"reboot_required"`
+	ScannedAt      int64    `json:"scanned_at"`
+	Error          string   `json:"error,omitempty"`
+}
+
+type Job struct {
+	ID     int64           `json:"id"`
+	Type   string          `json:"type"`
+	Params json.RawMessage `json:"params"`
+}
+
+type PollResponse struct {
+	Jobs []Job `json:"jobs"`
+}
+
+// Patch modes and reboot policies.
+const (
+	PatchAll      = "all"
+	PatchSecurity = "security"
+	PatchSelected = "selected"
+
+	RebootNever      = "never"
+	RebootIfRequired = "if_required"
+	RebootAlways     = "always"
+)
+
+type PatchParams struct {
+	Mode     string   `json:"mode"`
+	Packages []string `json:"packages,omitempty"` // Update.ID values when Mode == selected
+	Reboot   string   `json:"reboot"`
+}
+
+type SensorParams struct {
+	Sensor string `json:"sensor"`
+	Arg    string `json:"arg,omitempty"`
+}
+
+type SensorResult struct {
+	Rows []string `json:"rows"`
+}
+
+type JobProgress struct {
+	Output string `json:"output"`
+}
+
+type JobResult struct {
+	Status string          `json:"status"` // succeeded | failed
+	Output string          `json:"output"`
+	Result json.RawMessage `json:"result,omitempty"`
+}
+
+// SensorDef describes a question that can be asked of endpoints.
+type SensorDef struct {
+	Name        string `json:"name"`
+	Label       string `json:"label"`
+	Description string `json:"description"`
+	ArgLabel    string `json:"arg_label,omitempty"` // empty means the sensor takes no argument
+}
+
+// Sensors is the catalogue shared by server (for the UI) and agent (for execution).
+var Sensors = []SensorDef{
+	{Name: "os", Label: "Operating System", Description: "Platform name and version"},
+	{Name: "kernel", Label: "Kernel Version", Description: "Running kernel / OS build"},
+	{Name: "agent_version", Label: "Agent Version", Description: "Installed Ranium agent version"},
+	{Name: "uptime_days", Label: "Uptime (days)", Description: "Whole days since last boot"},
+	{Name: "reboot_required", Label: "Reboot Required", Description: "Whether a reboot is pending"},
+	{Name: "pending_updates", Label: "Pending Update Count", Description: "Number of available updates (from a fresh scan)"},
+	{Name: "package_version", Label: "Installed Package Version", Description: "Installed version of a package/program", ArgLabel: "Package or program name"},
+	{Name: "package_search", Label: "Installed Packages Matching", Description: "Installed packages whose name contains the text", ArgLabel: "Name contains"},
+	{Name: "service_status", Label: "Service Status", Description: "State of a system service", ArgLabel: "Service name"},
+	{Name: "listening_ports", Label: "Listening Ports", Description: "TCP/UDP ports in LISTEN state with owning process"},
+	{Name: "top_processes", Label: "Top Processes (CPU)", Description: "Five processes using the most CPU"},
+	{Name: "logged_in_users", Label: "Logged-in Users", Description: "Interactive user sessions"},
+	{Name: "file_exists", Label: "File Exists", Description: "Whether a path exists", ArgLabel: "Path"},
+	{Name: "file_sha256", Label: "File SHA-256", Description: "SHA-256 hash of a file", ArgLabel: "Path"},
+}
+
+func SensorByName(name string) (SensorDef, bool) {
+	for _, s := range Sensors {
+		if s.Name == name {
+			return s, true
+		}
+	}
+	return SensorDef{}, false
+}

@@ -1,5 +1,94 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# ranium
+# Ranium
 
-Created in [T3 Code](https://t3.codes).
+Endpoint monitoring and patch management, in the spirit of Tanium: a central server with a web console, and a small agent on every machine that reports live stats, answers questions across the fleet in seconds, and installs updates on demand.
+
+**Supported endpoints:** Windows (Windows Update), Debian/Ubuntu (apt), Fedora/RHEL/Rocky/Alma (dnf4 and dnf5), Alpine (apk).
+
+## Features
+
+- **Live monitoring:** CPU, memory, swap, load, disks, network throughput, process count and uptime, every 30 s, with history charts for 1h/6h/24h/7d.
+- **Inventory:** OS, kernel, CPU, memory, IPs and agent version, plus tags for grouping.
+- **Interact (questions):** ask every endpoint, or a filtered set, a question and get grouped answers in about a second. Examples: installed version of a package, matching packages, service status, listening ports, top processes, logged-in users, file exists, file SHA-256, reboot pending, uptime.
+- **Patching:**
+  - Each agent scans for updates on start, every 4 h, and on demand.
+  - The Patching page groups missing updates across the fleet, with vendor severity and a security flag.
+  - Deploy to one endpoint, a selection, or the whole fleet. Modes are *security only*, *all* or *selected packages*. Reboot policy is never, if required, or always. Deployments can be scheduled.
+  - Each endpoint gets only the selected updates that apply to it.
+  - Endpoints with nothing to install are skipped.
+- **Actions:** every deployment, scan and reboot is tracked per endpoint, with live streaming output, status, cancel, and expiry for endpoints that stay offline.
+- **Fast dispatch:** agents long-poll the server, so jobs start within a second without opening any inbound port on the endpoint.
+
+## Architecture
+
+```
+┌──────────────┐  HTTPS (agent → server only)   ┌──────────────────────────┐
+│ ranium-agent │ ── enroll / checkin / poll ──► │ ranium-server            │
+│  (service)   │ ◄────── jobs (long-poll) ───── │  REST API + web console  │
+└──────────────┘ ── inventory / job results ──► │  SQLite (data/ranium.db) │
+                                                └──────────────────────────┘
+```
+
+- `cmd/ranium-server`: one binary. The console is embedded, and storage is SQLite with no CGO.
+- `cmd/ranium-agent`: a static binary with no runtime dependencies. It installs itself as a systemd unit, an OpenRC service on Alpine, or a Windows Service.
+- `internal/agent/pkgmgr`: the `apt`, `dnf`, `apk` and `windows` backends. Windows drives the Windows Update Agent COM API through PowerShell, so it needs no extra modules.
+
+## Quick start
+
+Requires Go 1.26+.
+
+```sh
+make all                      # dist/ranium-server + agents for linux/windows × amd64/arm64
+./dist/ranium-server --agents-dir dist --data data
+```
+
+On first start the server prints a generated `admin` password, or you can set one with `--admin-password` / `RANIUM_ADMIN_PASSWORD`. Open http://localhost:8080, go to **Settings** and copy an install command:
+
+```sh
+# Linux (apt / dnf / apk), as root
+curl -fsSL http://SERVER:8080/install.sh | sudo sh -s -- <enroll-token>
+# minimal Alpine without curl
+wget -qO- http://SERVER:8080/install.sh | sh -s -- <enroll-token>
+```
+
+```powershell
+# Windows, elevated PowerShell
+& ([scriptblock]::Create((Invoke-WebRequest -UseBasicParsing 'http://SERVER:8080/install.ps1').Content)) -Token '<enroll-token>'
+```
+
+Or install manually: `ranium-agent install --server URL --enroll-token TOKEN`. Other agent commands are `run` (foreground), `scan` (print available updates), `uninstall` and `version`.
+
+## Server options
+
+| Flag | Env | Default | |
+|---|---|---|---|
+| `--listen` | `RANIUM_LISTEN` | `:8080` | listen address |
+| `--data` | `RANIUM_DATA` | `./data` | SQLite directory |
+| `--agents-dir` | `RANIUM_AGENTS_DIR` | `./dist` | agent binaries served to installers |
+| `--public-url` | `RANIUM_PUBLIC_URL` | from request | URL put in install commands |
+| `--tls-cert` / `--tls-key` | `RANIUM_TLS_CERT` / `_KEY` | | serve HTTPS directly |
+| `--admin-password` | `RANIUM_ADMIN_PASSWORD` | | (re)set admin password at start |
+| `--secure-cookies` | `RANIUM_SECURE_COOKIES=1` | | set behind a TLS proxy |
+| `--checkin-interval` | | `30s` | metrics interval pushed to agents |
+| `--metric-retention` | | `168h` | metric history kept |
+
+## Security notes
+
+- **Use HTTPS in production.** Pass `--tls-cert/--tls-key` or put the server behind a TLS-terminating proxy and set `--public-url https://…` and `--secure-cookies`. Over plain HTTP, agent tokens and console sessions travel in the clear.
+- Agents enroll with a shared token (rotatable in Settings) and then get a per-endpoint credential. Only its SHA-256 hash is stored on the server.
+- The agent runs as root/SYSTEM but only executes a fixed set of job types: scan, patch, reboot and the built-in sensors. **There is no arbitrary command execution.** Package names from the server are validated before being passed to the package manager.
+- Console: bcrypt password, HttpOnly SameSite=Strict session cookie, a CSRF header on state-changing requests, login rate limiting, and a strict CSP.
+
+## Notes per platform
+
+- **apt:** "security" means updates from a `*-security` suite. Upgrades use `apt-get upgrade --with-new-pkgs` with existing config files kept. Reboot-required comes from `/var/run/reboot-required`.
+- **dnf:** severity comes from `updateinfo` advisories. Security mode uses `dnf upgrade --security`. Reboot detection uses `dnf needs-restarting -r`, falling back to a kernel comparison.
+- **apk:** Alpine publishes no security metadata, so security-only deployments skip Alpine endpoints. Use *all* or *selected*. Reboot detection compares the running kernel with the installed `linux-<flavor>` package.
+- **Windows:** updates come from Windows Update / WSUS as configured on the machine. Severity is the MSRC rating. The security flag covers *Security Updates* and *Critical Updates*.
+
+## Development
+
+```sh
+make test   # go vet (linux + windows) and unit tests (package-manager output parsers, collector)
+```

@@ -1,0 +1,27 @@
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+LDFLAGS := -s -w -X ranium/internal/agent.Version=$(VERSION)
+GO ?= go
+export CGO_ENABLED := 0
+
+.PHONY: all server agents test run clean
+
+all: server agents
+
+server:
+	$(GO) build -trimpath -ldflags "$(LDFLAGS)" -o dist/ranium-server ./cmd/ranium-server
+
+# Static, CGO-free agent binaries: run on glibc and musl (Alpine) alike.
+agents:
+	GOOS=linux   GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o dist/ranium-agent-linux-amd64 ./cmd/ranium-agent
+	GOOS=linux   GOARCH=arm64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o dist/ranium-agent-linux-arm64 ./cmd/ranium-agent
+	GOOS=windows GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o dist/ranium-agent-windows-amd64.exe ./cmd/ranium-agent
+	GOOS=windows GOARCH=arm64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o dist/ranium-agent-windows-arm64.exe ./cmd/ranium-agent
+
+test:
+	$(GO) vet ./... && GOOS=windows $(GO) vet ./... && $(GO) test ./...
+
+run: all
+	./dist/ranium-server --agents-dir dist --data data
+
+clean:
+	rm -rf dist
