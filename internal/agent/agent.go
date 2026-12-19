@@ -33,6 +33,13 @@ type Agent struct {
 
 	mu       sync.Mutex
 	interval time.Duration
+
+	// Service is true when running under a service manager. On Windows the
+	// agent relies on it to restart after a self-update.
+	Service bool
+
+	liveMu sync.Mutex
+	live   bool // a process stream is running
 }
 
 func New(cfg *Config) *Agent {
@@ -53,6 +60,7 @@ func New(cfg *Config) *Agent {
 // Run blocks until ctx is cancelled.
 func (a *Agent) Run(ctx context.Context) error {
 	log.Printf("ranium-agent %s starting (package manager: %s, server: %s)", Version, a.pm.Name(), a.cfg.ServerURL)
+	cleanupOldBinary()
 	for ctx.Err() == nil {
 		if a.cfg.Token == "" {
 			if err := a.enroll(ctx); err != nil {
@@ -150,6 +158,9 @@ func (a *Agent) pollLoop(ctx context.Context) error {
 		for _, j := range resp.Jobs {
 			go a.runJob(ctx, j)
 		}
+		if resp.LiveProcesses {
+			a.startLive(ctx)
+		}
 	}
 	return ctx.Err()
 }
@@ -236,7 +247,7 @@ func (a *Agent) runJob(ctx context.Context, j proto.Job) {
 		}
 	}()
 
-	result, reboot, err := a.execJob(ctx, j, out)
+	result, after, err := a.execJob(ctx, j, out)
 	close(done)
 
 	res := proto.JobResult{Status: proto.StatusSucceeded, Result: result}
@@ -254,22 +265,24 @@ func (a *Agent) runJob(ctx context.Context, j proto.Job) {
 			break
 		}
 	}
-	if reboot {
-		rebootNow()
+	if after != nil {
+		after()
 	}
 }
 
-func (a *Agent) execJob(ctx context.Context, j proto.Job, out io.Writer) (json.RawMessage, bool, error) {
+// execJob runs a job. after, if set, runs once the result has been reported
+// (a reboot, or a restart into a new agent binary).
+func (a *Agent) execJob(ctx context.Context, j proto.Job, out io.Writer) (result json.RawMessage, after func(), err error) {
 	switch j.Type {
 	case proto.JobScan:
 		fmt.Fprintf(out, "Scanning for updates with %s...\n", a.pm.Name())
 		err := a.scanAndReport(ctx, out)
-		return nil, false, err
+		return nil, nil, err
 
 	case proto.JobPatch:
 		var p proto.PatchParams
 		if err := json.Unmarshal(j.Params, &p); err != nil {
-			return nil, false, err
+			return nil, nil, err
 		}
 		fmt.Fprintf(out, "Installing updates (mode=%s, reboot=%s) with %s\n", p.Mode, p.Reboot, a.pm.Name())
 		pctx, cancel := context.WithTimeout(ctx, 3*time.Hour)
@@ -280,7 +293,7 @@ func (a *Agent) execJob(ctx context.Context, j proto.Job, out io.Writer) (json.R
 		fmt.Fprintln(out, "\nRescanning...")
 		_ = a.scanAndReport(ctx, io.Discard)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, err
 		}
 		need := a.pm.RebootRequired(ctx)
 		reboot := p.Reboot == proto.RebootAlways || (p.Reboot == proto.RebootIfRequired && need)
@@ -290,25 +303,50 @@ func (a *Agent) execJob(ctx context.Context, j proto.Job, out io.Writer) (json.R
 		case need:
 			fmt.Fprintln(out, "A reboot is required to finish applying updates.")
 		}
-		return nil, reboot, nil
+		if reboot {
+			return nil, rebootNow, nil
+		}
+		return nil, nil, nil
 
 	case proto.JobReboot:
 		fmt.Fprintln(out, "Rebooting in 10 seconds.")
-		return nil, true, nil
+		return nil, rebootNow, nil
+
+	case proto.JobUpdateAgent:
+		var p proto.UpdateAgentParams
+		if err := json.Unmarshal(j.Params, &p); err != nil {
+			return nil, nil, err
+		}
+		fmt.Fprintf(out, "Updating agent %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
+		a.pkgMu.Lock() // don't swap binaries in the middle of a patch job
+		err := a.selfUpdate(ctx, p, out)
+		a.pkgMu.Unlock()
+		if errors.Is(err, errAlreadyCurrent) {
+			return nil, nil, nil
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if runtime.GOOS == "windows" && !a.Service {
+			fmt.Fprintln(out, "The agent is not running as a service: restart it to use the new version.")
+			return nil, nil, nil
+		}
+		fmt.Fprintln(out, "Restarting the agent.")
+		return nil, a.restartSelf, nil
 
 	case proto.JobSensor:
 		var p proto.SensorParams
 		if err := json.Unmarshal(j.Params, &p); err != nil {
-			return nil, false, err
+			return nil, nil, err
 		}
 		rows, err := a.runSensor(ctx, p)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, err
 		}
 		b, _ := json.Marshal(proto.SensorResult{Rows: rows})
-		return b, false, nil
+		return b, nil, nil
 	}
-	return nil, false, fmt.Errorf("unsupported job type %q", j.Type)
+	return nil, nil, fmt.Errorf("unsupported job type %q", j.Type)
 }
 
 func rebootNow() {

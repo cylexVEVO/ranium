@@ -39,7 +39,9 @@ func (p *program) Start(service.Service) error {
 	p.cancel, p.done = cancel, make(chan struct{})
 	go func() {
 		defer close(p.done)
-		_ = agent.New(p.cfg).Run(ctx)
+		a := agent.New(p.cfg)
+		a.Service = true
+		_ = a.Run(ctx)
 	}()
 	return nil
 }

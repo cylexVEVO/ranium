@@ -100,7 +100,7 @@ function progressText(a) {
   if (c.cancelled) bits.push(`${c.cancelled} cancelled`);
   return bits.join(' · ');
 }
-const KIND_LABEL = { patch: 'Patch', scan: 'Scan', reboot: 'Reboot', sensor: 'Question' };
+const KIND_LABEL = { patch: 'Patch', scan: 'Scan', reboot: 'Reboot', sensor: 'Question', update_agent: 'Agent update' };
 
 function copyButton(text) {
   return `<button class="btn btn-sm" data-copy="${esc(text)}" type="button">Copy</button>`;
@@ -178,7 +178,8 @@ async function createAction(req, { quiet = false } = {}) {
   try {
     const r = await post('/api/actions', req);
     if (!quiet) {
-      const extra = r.skipped ? ` (${r.skipped} endpoint(s) skipped: nothing to install)` : '';
+      const why = req.kind === 'update_agent' ? 'already up to date' : 'nothing to install';
+      const extra = r.skipped ? ` (${r.skipped} endpoint(s) skipped: ${why})` : '';
       toast(`Action #${r.action.id} queued for ${r.action.total} endpoint(s)${extra}`, 'ok');
     }
     return r.action;
@@ -223,6 +224,7 @@ function patchModal({ target, endpointIds, filter, packages, count }) {
 
 async function simpleAction(kind, endpointIds, label) {
   if (kind === 'reboot' && !(await confirmModal('Reboot endpoints', `Reboot ${esc(label)}? Users will be disconnected.`, 'Reboot', true))) return null;
+  if (kind === 'update_agent' && !(await confirmModal('Update agent', `Update the Ranium agent on ${esc(label)} to the build this server distributes? Each agent downloads it, verifies its SHA-256, replaces itself and restarts (a few seconds offline).`, 'Update agent'))) return null;
   return createAction({ kind, endpoint_ids: endpointIds });
 }
 
@@ -382,7 +384,7 @@ function viewEndpoints(el) {
   el.innerHTML = `<div class="page-head"><h1>Endpoints</h1><span class="sub" id="e-count"></span></div>
     <div class="toolbar">
       <input class="search" type="search" placeholder="Search hostname, IP, OS…" id="f-q">
-      <select id="f-status"><option value="">All statuses</option><option value="online">Online</option><option value="offline">Offline</option><option value="updates">Needs updates</option><option value="security">Needs security updates</option><option value="reboot">Reboot pending</option></select>
+      <select id="f-status"><option value="">All statuses</option><option value="online">Online</option><option value="offline">Offline</option><option value="updates">Needs updates</option><option value="security">Needs security updates</option><option value="reboot">Reboot pending</option><option value="agent">Agent update available</option></select>
       <select id="f-os"><option value="">All OS</option><option value="linux">Linux</option><option value="windows">Windows</option></select>
       <select id="f-pm"><option value="">All package managers</option><option>apt</option><option>dnf</option><option>apk</option><option>windows</option></select>
       <select id="f-tag"><option value="">All tags</option></select>
@@ -393,6 +395,7 @@ function viewEndpoints(el) {
       <button class="btn btn-sm btn-primary" data-act="patch" type="button">Deploy patches…</button>
       <button class="btn btn-sm" data-act="ask" type="button">Ask a question…</button>
       <button class="btn btn-sm" data-act="tag" type="button">Tag…</button>
+      <button class="btn btn-sm" data-act="update_agent" type="button">Update agent…</button>
       <button class="btn btn-sm btn-danger" data-act="reboot" type="button">Reboot…</button>
       <span class="spacer" style="flex:1"></span>
       <button class="btn btn-sm btn-ghost" data-act="clear" type="button">Clear selection</button>
@@ -418,6 +421,7 @@ function viewEndpoints(el) {
         case 'updates': return e.update_count > 0;
         case 'security': return e.security_count > 0;
         case 'reboot': return e.reboot_required;
+        case 'agent': return e.agent_update_available;
       }
       return true;
     });
@@ -450,7 +454,7 @@ function viewEndpoints(el) {
       return `<tr class="clickable" data-href="#/endpoints/${esc(e.id)}">
         <td class="check"><input type="checkbox" data-sel="${esc(e.id)}" ${st.selected.has(e.id) ? 'checked' : ''} aria-label="Select ${esc(e.hostname)}"></td>
         <td>${onlinePill(e)}</td>
-        <td><a href="#/endpoints/${esc(e.id)}"><strong>${esc(e.hostname)}</strong></a>${e.reboot_required ? ' <span class="badge warning" title="Reboot pending"><span class="ico">⟳</span>Reboot</span>' : ''}
+        <td><a href="#/endpoints/${esc(e.id)}"><strong>${esc(e.hostname)}</strong></a>${e.reboot_required ? ' <span class="badge warning" title="Reboot pending"><span class="ico">⟳</span>Reboot</span>' : ''}${e.agent_update_available ? ' <span class="badge info" title="This server distributes a different agent build">Agent update</span>' : ''}
           <div>${e.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join('')}</div></td>
         <td class="nowrap">${esc(osLabel(e.info))}<div class="faint" style="font-size:12px">${esc(e.info.pkg_manager || '')} · ${esc(e.info.arch || '')}</div></td>
         <td class="mono">${esc((e.info.ips || [])[0] || '–')}</td>
@@ -495,7 +499,7 @@ function viewEndpoints(el) {
     const eps = st.list.filter((x) => st.selected.has(x.id));
     const label = `${ids.length} endpoint${ids.length === 1 ? '' : 's'}`;
     if (act === 'clear') { st.selected.clear(); render(); }
-    if (act === 'scan' || act === 'reboot') { if (await simpleAction(act, ids, label)) load(); }
+    if (act === 'scan' || act === 'reboot' || act === 'update_agent') { if (await simpleAction(act, ids, label)) load(); }
     if (act === 'patch') patchModal({ target: `${label} selected`, endpointIds: ids, count: ids.length });
     if (act === 'tag') tagsModal(eps, load);
     if (act === 'ask') { handoff.questionTargets = eps.map((x) => ({ id: x.id, hostname: x.hostname })); location.hash = '#/interact'; }
@@ -518,6 +522,7 @@ function viewEndpoint(el, id) {
           <button class="btn" data-act="scan" type="button">Scan now</button>
           <button class="btn btn-primary" data-act="patch" type="button">Deploy patches…</button>
           <button class="btn" data-act="tags" type="button">Tags…</button>
+          <button class="btn" data-act="update_agent" type="button" hidden>Update agent</button>
           <button class="btn btn-danger" data-act="reboot" type="button">Reboot</button>
           <button class="btn btn-ghost btn-danger" data-act="delete" type="button">Remove</button>
         </div></div>
@@ -534,6 +539,10 @@ function viewEndpoint(el, id) {
           <div><div class="chart-title"><strong>Disk (fullest filesystem)</strong></div><div id="c-disk"></div></div>
           <div><div class="chart-title"><strong>Network</strong><span class="legend"><span><i style="background:var(--series-1)"></i>Received</span><span><i style="background:var(--series-2)"></i>Sent</span></span></div><div id="c-net"></div></div>
         </div></div>
+      <div class="card" style="margin-bottom:16px"><div class="card-head"><h2>Processes</h2><span class="faint" id="proc-meta" style="font-size:12px"></span><span class="spacer"></span>
+          <input type="search" placeholder="Filter processes…" id="proc-q" style="height:28px;width:200px" hidden>
+          <button class="btn btn-sm btn-primary" id="proc-toggle" type="button">Start live view</button></div>
+        <div id="proc-body"></div></div>
       <div class="card" style="margin-bottom:16px"><div class="card-head"><h2 id="upd-title">Available updates</h2><span class="faint" id="upd-scan" style="font-size:12px"></span><span class="spacer"></span>
           <input type="search" placeholder="Filter updates…" id="upd-q" style="height:28px;width:200px">
           <button class="btn btn-sm btn-primary" data-act="install-selected" type="button" disabled>Install selected</button></div>
@@ -541,6 +550,17 @@ function viewEndpoint(el, id) {
         <div class="table-wrap"><table><thead><tr><th class="check"><input type="checkbox" id="upd-all" aria-label="Select all updates"></th><th>Update</th><th>Installed</th><th>Available</th><th>Severity</th><th>Source</th></tr></thead><tbody id="upd-body"></tbody></table></div></div>
       <div class="card"><h2>Recent jobs</h2><div class="table-wrap"><table><thead><tr><th>Action</th><th>Status</th><th>Started</th><th>Duration</th><th></th></tr></thead><tbody id="ep-jobs"></tbody></table></div></div>`;
     mounted = true;
+    renderProcs();
+    $('#proc-toggle').addEventListener('click', () => (live.on ? liveStop() : liveStart()));
+    $('#proc-q').addEventListener('input', (e) => { live.q = e.target.value.toLowerCase(); renderProcs(); });
+    $('#proc-body').addEventListener('click', (e) => {
+      const th = e.target.closest('[data-psort]');
+      if (!th) return;
+      const k = th.dataset.psort;
+      live.dir = live.sort === k ? -live.dir : (['name', 'user', 'status'].includes(k) ? 1 : -1);
+      live.sort = k;
+      renderProcs();
+    });
 
     $('.seg', el).addEventListener('click', (e) => {
       const b = e.target.closest('[data-range]');
@@ -558,6 +578,7 @@ function viewEndpoint(el, id) {
       const ep = st.ep;
       if (act === 'scan') { if (await simpleAction('scan', [id], ep.hostname)) setTimeout(loadJobs, 800); }
       if (act === 'reboot') { if (await simpleAction('reboot', [id], ep.hostname)) setTimeout(loadJobs, 800); }
+      if (act === 'update_agent') { if (await simpleAction('update_agent', [id], ep.hostname)) setTimeout(loadJobs, 800); }
       if (act === 'patch') patchModal({ target: ep.hostname, endpointIds: [id], count: 1 });
       if (act === 'tags') tagsModal([ep], load);
       if (act === 'install-selected') {
@@ -606,6 +627,7 @@ function viewEndpoint(el, id) {
       throw err;
     }
     if (!mounted) { mount(); loadCharts(); }
+    e.updates = e.updates || []; // omitted from the JSON when empty
     st.ep = e;
     const i = e.info, m = e.metrics || {};
     $('#ep-name').textContent = e.hostname;
@@ -613,9 +635,11 @@ function viewEndpoint(el, id) {
     $('#ep-info').innerHTML = [
       ['OS', osLabel(i)], ['Kernel', i.kernel_version], ['Architecture', i.arch], ['Package manager', i.pkg_manager],
       ['CPU', `${i.cpu_model || '–'}${i.cpu_cores ? ` (${i.cpu_cores} threads)` : ''}`], ['Memory', fmtBytes(i.mem_total)],
-      ['IP addresses', (i.ips || []).join(', ') || '–'], ['Uptime', fmtDuration(m.uptime)], ['Agent', i.agent_version],
+      ['IP addresses', (i.ips || []).join(', ') || '–'], ['Uptime', fmtDuration(m.uptime)], ['Agent', `${i.agent_version || '–'}${e.agent_update_available ? ' · update available' : ''}`],
       ['Enrolled', fmtTime(e.first_seen)], ['Last seen', `${ago(e.last_seen)}`], ['Endpoint ID', e.id],
     ].map(([k, v]) => `<dt>${k}</dt><dd>${esc(v || '–')}</dd>`).join('');
+    $('[data-act=update_agent]', el).hidden = !e.agent_update_available;
+    $('#proc-toggle').disabled = !e.online && !live.on;
     $('#ep-sampled').textContent = m.ts ? `sampled ${ago(m.ts)}` : '';
     const stat = (l, v) => `<div class="stat"><div class="label">${l}</div><div class="value">${v}</div></div>`;
     $('#ep-live').innerHTML = stat('CPU', fmtPct(m.cpu_percent)) + stat('Memory', fmtPct(m.mem_percent)) + stat('Swap', fmtPct(m.swap_percent))
@@ -645,9 +669,92 @@ function viewEndpoint(el, id) {
     lineChart($('#c-net'), r.points, [{ key: 'rx', label: 'Received', color: 'var(--series-1)' }, { key: 'tx', label: 'Sent', color: 'var(--series-2)' }],
       { range, height: 150, format: fmtRate, area: false });
   };
+  // Live processes: streamed only while this panel is on. Stops on Stop, on
+  // leaving the page, and while the tab is hidden (resuming when it's back);
+  // the server also ends the stream if the console stops asking (30s lease).
+  const live = { on: false, pausedHidden: false, timer: 0, snap: null, startedAt: 0, sort: 'cpu', dir: -1, q: '' };
+  const liveStart = async () => {
+    try {
+      const r = await post(`/api/endpoints/${id}/processes`);
+      Object.assign(live, { on: true, pausedHidden: false, snap: r.snapshot, startedAt: Date.now() / 1000 });
+    } catch (err) { toast(err.message, 'error'); return; }
+    renderProcs();
+    liveTick();
+  };
+  const liveTick = () => {
+    clearTimeout(live.timer);
+    if (!live.on) return;
+    live.timer = setTimeout(async () => {
+      if (!live.on) return;
+      try {
+        const r = await get(`/api/endpoints/${id}/processes`);
+        if (!r.active) { live.on = false; toast('Live process view ended', ''); }
+        live.snap = r.snapshot || live.snap;
+      } catch (_) { /* transient; keep trying */ }
+      renderProcs();
+      liveTick();
+    }, 2000);
+  };
+  const liveStop = (opts = {}) => {
+    clearTimeout(live.timer);
+    if (live.on) api('DELETE', `/api/endpoints/${id}/processes`).catch(() => {});
+    live.on = false;
+    live.pausedHidden = !!opts.hidden;
+    if (mounted) renderProcs();
+  };
+  const onVisibility = () => {
+    if (document.hidden && live.on) liveStop({ hidden: true });
+    else if (!document.hidden && live.pausedHidden) liveStart();
+  };
+  document.addEventListener('visibilitychange', onVisibility);
+
+  const PCOLS = [['pid', 'PID', 'num'], ['name', 'Name', ''], ['user', 'User', ''], ['cpu', 'CPU', ''], ['rss', 'Memory', ''], ['io_r', 'Disk read', 'num'], ['io_w', 'Disk write', 'num'], ['threads', 'Threads', 'num'], ['status', 'State', '']];
+  // A small bar plus value; CPU is per core so a busy process can pass 100%.
+  const ubar = (pct, text, hot) => `<div class="ubar${hot ? ' hot' : ''}"><i style="width:${Math.min(100, Math.max(0, pct)).toFixed(1)}%"></i></div><span class="num">${text}</span>`;
+  const ioRate = (n) => (n ? fmtRate(n) : '<span class="faint">–</span>');
+  function renderProcs() {
+    const body = $('#proc-body');
+    if (!body) return;
+    const btn = $('#proc-toggle');
+    btn.textContent = live.on ? 'Stop' : 'Start live view';
+    btn.classList.toggle('btn-primary', !live.on);
+    $('#proc-q').hidden = !live.snap;
+    const snap = live.snap;
+    const fresh = snap && live.on && Date.now() / 1000 - snap.time < 10;
+    $('#proc-meta').innerHTML = live.on
+      ? (fresh ? '<span class="status running"><span class="ico"><span class="spin">◠</span></span>Live</span> · updates every 2s' : 'Waiting for the agent…')
+      : (live.pausedHidden ? 'Paused while the tab is hidden' : (snap ? `Stopped · last snapshot ${ago(snap.time)}` : ''));
+    if (!snap) {
+      body.innerHTML = live.on
+        ? '<div class="empty">Starting… the agent sends its first snapshot within a few seconds.</div>'
+        : '<div class="empty"><strong>Live process list</strong>See what is using CPU and memory right now, like <code>top</code>. The agent only streams while this view is on.</div>';
+      return;
+    }
+    const stat = (l, v) => `<div class="stat"><div class="label">${l}</div><div class="value">${v}</div></div>`;
+    const q = live.q;
+    const rows = snap.procs.filter((p) => !q || `${p.pid} ${p.name} ${p.user} ${p.cmd}`.toLowerCase().includes(q));
+    const k = live.sort;
+    rows.sort((a, b) => { const x = a[k] ?? '', y = b[k] ?? ''; return (typeof x === 'string' ? x.localeCompare(y) : x - y) * live.dir; });
+    const shown = snap.total > snap.procs.length ? ` (busiest ${snap.procs.length} shown)` : '';
+    body.innerHTML = `<div class="stat-row" style="margin-bottom:12px">${stat('CPU', fmtPct(snap.cpu_percent))}${stat('Memory', `${fmtPct(snap.mem_percent)} <span class="faint" style="font-size:12px">${fmtBytes(snap.mem_used)} / ${fmtBytes(snap.mem_total)}</span>`)}${st.ep && st.ep.info.os !== 'windows' ? stat('Load (1m)', (snap.load1 ?? 0).toFixed(2)) : ''}${stat('Disk I/O', `<span style="font-size:15px">↓ ${fmtRate(snap.io_r || 0)} · ↑ ${fmtRate(snap.io_w || 0)}</span>`)}${stat('Processes', `${snap.total}${shown ? `<span class="faint" style="font-size:12px">${shown}</span>` : ''}`)}</div>
+      <div class="table-wrap proc-wrap"><table class="proc-table"><thead><tr>${PCOLS.map(([c, l, cls]) => `<th class="sortable ${cls}" data-psort="${c}">${l}${live.sort === c ? (live.dir < 0 ? ' ↓' : ' ↑') : ''}</th>`).join('')}</tr></thead><tbody>
+      ${rows.length ? rows.map((p) => `<tr title="${esc(p.cmd || p.name)}">
+        <td class="num mono">${p.pid}</td>
+        <td class="proc-name"><strong>${esc(p.name || '?')}</strong>${p.cmd && p.cmd !== p.name ? `<span class="faint mono proc-cmd">${esc(p.cmd)}</span>` : ''}</td>
+        <td class="faint">${esc(p.user || '')}</td>
+        <td class="ucell">${ubar(p.cpu, `${p.cpu.toFixed(1)}%`, p.cpu >= 80)}</td>
+        <td class="ucell">${ubar(p.mem, `${fmtBytes(p.rss)} <span class="faint">${p.mem.toFixed(1)}%</span>`, p.mem >= 25)}</td>
+        <td class="num">${ioRate(p.io_r)}</td>
+        <td class="num">${ioRate(p.io_w)}</td>
+        <td class="num faint">${p.threads || ''}</td>
+        <td class="faint">${esc(p.status || '')}</td></tr>`).join('') : `<tr><td colspan="${PCOLS.length}"><div class="empty">No processes match.</div></td></tr>`}
+      </tbody></table></div>
+      <p class="faint" style="font-size:12px;margin:8px 0 0">CPU is per core, like <code>top</code>: a process using two full cores shows 200%. Shows the top CPU users plus the biggest memory and disk users.</p>`;
+  }
+
   const s1 = poller(load, 5000);
   const s2 = poller(loadCharts, 30000);
-  return () => { s1(); s2(); };
+  return () => { s1(); s2(); liveStop(); document.removeEventListener('visibilitychange', onVisibility); };
 }
 
 // ---------------------------------------------------------------- interact
@@ -927,6 +1034,7 @@ function viewSettings(el) {
           <label>Linux without curl, e.g. minimal Alpine (as root)<div class="copy-field"><code>${esc(s.install.linux_wget)}</code>${copyButton(s.install.linux_wget)}</div></label>
           <label>Windows — elevated PowerShell<div class="copy-field"><code>${esc(s.install.windows)}</code>${copyButton(s.install.windows)}</div></label>
         </div>
+        ${s.outdated_agents ? `<div class="callout" style="margin:12px 0;display:flex;align-items:center;gap:12px"><span><strong>${s.outdated_agents} endpoint${s.outdated_agents === 1 ? '' : 's'}</strong> run${s.outdated_agents === 1 ? 's' : ''} a different agent build than this server distributes.</span><span class="spacer" style="flex:1"></span><button class="btn btn-sm btn-primary" id="s-upd-agents" type="button">Update agents…</button></div>` : ''}
         <p class="faint" style="font-size:12.5px;margin-bottom:0">Available binaries: ${s.agents.length ? s.agents.map((a) => `<a href="/download/${esc(a)}">${esc(a)}</a>`).join(', ') : 'none'} · Server URL: <code>${esc(s.server_url)}</code> (override with <code>--public-url</code>)</p>
       </div>
       <div class="card"><h2>Enrollment token</h2>
@@ -940,6 +1048,11 @@ function viewSettings(el) {
           <button class="btn btn-primary" type="submit">Update password</button>
         </form><div class="form-error" id="s-pw-err"></div>
       </div>`;
+    $('#s-upd-agents')?.addEventListener('click', async () => {
+      if (!(await confirmModal('Update agents', `Update the agent on ${s.outdated_agents} endpoint(s)? Each downloads the new build from this server, verifies it, and restarts. Offline endpoints pick the update up within 24 hours of coming back.`, 'Update agents'))) return;
+      const a = await createAction({ kind: 'update_agent', filter: {} });
+      if (a) location.hash = `#/actions/${a.id}`;
+    });
     $('#s-rotate').addEventListener('click', async () => {
       if (!(await confirmModal('Rotate enrollment token', 'Installers using the current token will stop working.', 'Rotate', true))) return;
       draw(await post('/api/settings/rotate-enroll-token'));

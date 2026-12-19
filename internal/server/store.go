@@ -217,6 +217,7 @@ type Endpoint struct {
 	FirstSeen      int64            `json:"first_seen"`
 	LastSeen       int64            `json:"last_seen"`
 	Online         bool             `json:"online"`
+	AgentUpdate    bool             `json:"agent_update_available"` // set by the server, not stored
 }
 
 const endpointCols = `id, hostname, info, metrics, tags, update_count, security_count, reboot_required, scanned_at, scan_error, first_seen, last_seen`

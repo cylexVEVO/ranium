@@ -9,6 +9,8 @@ const (
 	JobPatch  = "patch"  // install updates
 	JobReboot = "reboot" // reboot the endpoint
 	JobSensor = "sensor" // answer a question (run a sensor) and return rows
+	// JobUpdateAgent replaces the agent binary with the one the server serves.
+	JobUpdateAgent = "update_agent"
 )
 
 // Job statuses.
@@ -43,6 +45,7 @@ type SystemInfo struct {
 	Arch            string   `json:"arch"`
 	PkgManager      string   `json:"pkg_manager"` // apt | dnf | apk | windows | none
 	AgentVersion    string   `json:"agent_version"`
+	AgentSHA256     string   `json:"agent_sha256,omitempty"`
 	CPUModel        string   `json:"cpu_model"`
 	CPUCores        int      `json:"cpu_cores"`
 	MemTotal        uint64   `json:"mem_total"`
@@ -126,6 +129,54 @@ type Job struct {
 
 type PollResponse struct {
 	Jobs []Job `json:"jobs"`
+	// LiveProcesses asks the agent to start streaming process snapshots.
+	LiveProcesses bool `json:"live_processes,omitempty"`
+}
+
+// UpdateAgentParams names the binary to download from /download/<File>.
+type UpdateAgentParams struct {
+	File   string `json:"file"`
+	SHA256 string `json:"sha256"`
+}
+
+// ProcessSnapshot is one frame of the live process view.
+type ProcessSnapshot struct {
+	Time       int64     `json:"time"`
+	CPUPercent float64   `json:"cpu_percent"`
+	MemPercent float64   `json:"mem_percent"`
+	MemTotal   uint64    `json:"mem_total"`
+	MemUsed    uint64    `json:"mem_used"`
+	Load1      float64   `json:"load1"`
+	Total      int       `json:"total"`   // processes on the machine
+	Running    int       `json:"running"` // in the running state
+	Procs      []Process `json:"procs"`   // the busiest, see MaxLiveProcs
+	IORead     uint64    `json:"io_r"`    // all processes, bytes/s
+	IOWrite    uint64    `json:"io_w"`
+}
+
+// MaxLiveProcs bounds the processes in one snapshot.
+const MaxLiveProcs = 150
+
+type Process struct {
+	PID        int32   `json:"pid"`
+	PPID       int32   `json:"ppid"`
+	Name       string  `json:"name"`
+	User       string  `json:"user"`
+	Status     string  `json:"status"`
+	CPUPercent float64 `json:"cpu"`
+	MemPercent float64 `json:"mem"`
+	RSS        uint64  `json:"rss"`
+	IORead     uint64  `json:"io_r"` // disk bytes read per second
+	IOWrite    uint64  `json:"io_w"` // disk bytes written per second
+	Threads    int32   `json:"threads"`
+	Started    int64   `json:"started"`
+	Cmdline    string  `json:"cmd"`
+}
+
+// LiveAck is the server's reply to a snapshot: whether to keep streaming.
+type LiveAck struct {
+	Continue bool `json:"continue"`
+	Interval int  `json:"interval"` // seconds until the next snapshot
 }
 
 // Patch modes and reboot policies.

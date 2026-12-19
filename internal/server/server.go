@@ -33,6 +33,8 @@ type Server struct {
 	st   *Store
 	opt  Options
 	hub  *hub
+	live *liveHub
+	bins binaryCache
 	mux  *http.ServeMux
 	fail failLimiter
 }
@@ -44,7 +46,7 @@ func New(st *Store, opt Options) (*Server, error) {
 	if opt.MetricRetention <= 0 {
 		opt.MetricRetention = 7 * 24 * time.Hour
 	}
-	s := &Server{st: st, opt: opt, hub: newHub(), mux: http.NewServeMux(), fail: failLimiter{m: map[string][]time.Time{}}}
+	s := &Server{st: st, opt: opt, hub: newHub(), live: newLiveHub(), mux: http.NewServeMux(), fail: failLimiter{m: map[string][]time.Time{}}}
 	if err := s.bootstrap(); err != nil {
 		return nil, err
 	}
@@ -114,6 +116,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/agent/poll", s.agentAuth(s.agentPoll))
 	m.HandleFunc("POST /api/agent/jobs/{id}/progress", s.agentAuth(s.agentJobProgress))
 	m.HandleFunc("POST /api/agent/jobs/{id}/result", s.agentAuth(s.agentJobResult))
+	m.HandleFunc("POST /api/agent/processes", s.agentAuth(s.agentProcesses))
 
 	// Agent distribution (public: binaries and scripts contain no secrets).
 	m.HandleFunc("GET /install.sh", s.installSh)
@@ -132,6 +135,9 @@ func (s *Server) routes() {
 	m.HandleFunc("DELETE /api/endpoints/{id}", s.ui(s.deleteEndpoint))
 	m.HandleFunc("GET /api/endpoints/{id}/metrics", s.ui(s.endpointMetrics))
 	m.HandleFunc("GET /api/endpoints/{id}/jobs", s.ui(s.endpointJobs))
+	m.HandleFunc("GET /api/endpoints/{id}/processes", s.ui(s.getProcesses))
+	m.HandleFunc("POST /api/endpoints/{id}/processes", s.ui(s.startProcesses))
+	m.HandleFunc("DELETE /api/endpoints/{id}/processes", s.ui(s.stopProcesses))
 	m.HandleFunc("GET /api/patches", s.ui(s.patches))
 	m.HandleFunc("GET /api/sensors", s.ui(s.sensors))
 	m.HandleFunc("GET /api/actions", s.ui(s.listActions))

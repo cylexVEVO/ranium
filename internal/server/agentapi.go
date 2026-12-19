@@ -123,11 +123,12 @@ func (s *Server) agentPoll(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		left := time.Until(deadline)
-		if len(jobs) > 0 || left <= 0 {
+		live := s.live.wanted(id)
+		if len(jobs) > 0 || live || left <= 0 {
 			if jobs == nil {
 				jobs = []proto.Job{}
 			}
-			writeJSON(w, proto.PollResponse{Jobs: jobs})
+			writeJSON(w, proto.PollResponse{Jobs: jobs, LiveProcesses: live})
 			return
 		}
 		// Re-check every 5s too, so scheduled actions start when they become due.

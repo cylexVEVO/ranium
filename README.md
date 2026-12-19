@@ -9,6 +9,7 @@ Endpoint monitoring and patch management, in the spirit of Tanium: a central ser
 ## Features
 
 - **Live monitoring:** CPU, memory, swap, load, disks, network throughput, process count and uptime, every 30 s, with history charts for 1h/6h/24h/7d.
+- **Live processes:** a `top`-style view per endpoint, refreshed every 2 s, with CPU, memory and disk read/write per process. Sort by any column and filter by name, user or command. It streams only while you have it open: it stops when you press Stop, leave the page or hide the tab, and the server ends it 30 s after the console stops asking.
 - **Inventory:** OS, kernel, CPU, memory, IPs and agent version, plus tags for grouping.
 - **Interact (questions):** ask every endpoint, or a filtered set, a question and get grouped answers in about a second. Examples: installed version of a package, matching packages, service status, listening ports, top processes, logged-in users, file exists, file SHA-256, reboot pending, uptime.
 - **Patching:**
@@ -17,6 +18,8 @@ Endpoint monitoring and patch management, in the spirit of Tanium: a central ser
   - Deploy to one endpoint, a selection, or the whole fleet. Modes are *security only*, *all* or *selected packages*. Reboot policy is never, if required, or always. Deployments can be scheduled.
   - Each endpoint gets only the selected updates that apply to it.
   - Endpoints with nothing to install are skipped.
+  - apt never removes packages during a deployment. Packages that apt keeps back are upgraded on their own when that is safe. Otherwise the job fails and says why, for example that the upgrade would remove another package or that the package is held.
+- **Agent updates:** endpoints whose agent differs from the build the server distributes are flagged. Update them from the endpoint list, an endpoint's page, or Settings. Each agent downloads the new build from the server, checks its SHA-256 and that it starts, replaces itself and restarts.
 - **Actions:** every deployment, scan and reboot is tracked per endpoint, with live streaming output, status, cancel, and expiry for endpoints that stay offline.
 - **Fast dispatch:** agents long-poll the server, so jobs start within a second without opening any inbound port on the endpoint.
 
@@ -48,7 +51,9 @@ The script downloads the latest GitHub release and checks it against `SHA256SUMS
 - the agent binaries to `/usr/local/share/ranium/agents`
 - the `ranium-server` service, running as a `ranium` system user, with data in `/var/lib/ranium`
 
-Settings are in `/etc/ranium/server.env`. On a first install the script prints the generated admin password. Running it again upgrades in place.
+Settings are in `/etc/ranium/server.env`. On a first install the script prints the generated admin password.
+
+**Upgrading:** run the script again. It replaces the server and the agent binaries it distributes, and keeps your data and settings. Endpoints then show *Agent update*: select them, or use **Settings → Update agents…**, to roll the new agent out. Agents can also be updated by re-running their install command.
 
 | Option | Effect |
 |---|---|

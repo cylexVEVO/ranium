@@ -180,6 +180,7 @@ func (s *Server) listEndpoints(w http.ResponseWriter, r *http.Request) {
 	if eps == nil {
 		eps = []*Endpoint{}
 	}
+	s.markAgentUpdates(eps...)
 	writeJSON(w, eps)
 }
 
@@ -195,6 +196,7 @@ func (s *Server) getEndpoint(w http.ResponseWriter, r *http.Request) {
 	if e.Updates == nil {
 		e.Updates = []proto.Update{}
 	}
+	s.markAgentUpdates(e)
 	writeJSON(w, e)
 }
 
@@ -431,7 +433,7 @@ func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	expires := map[string]int{proto.JobSensor: 10, proto.JobScan: 60, proto.JobReboot: 60, proto.JobPatch: 24 * 60}[req.Kind]
+	expires := map[string]int{proto.JobSensor: 10, proto.JobScan: 60, proto.JobReboot: 60, proto.JobPatch: 24 * 60, proto.JobUpdateAgent: 24 * 60}[req.Kind]
 	if req.ExpiresMinutes > 0 {
 		expires = min(req.ExpiresMinutes, 30*24*60)
 	}
@@ -541,6 +543,27 @@ func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
 			label += " (reboot: " + strings.ReplaceAll(p.Reboot, "_", " ") + ")"
 		}
 		params = p
+	case proto.JobUpdateAgent:
+		label = "Update agent"
+		bins := s.agentBinaries()
+		missing := 0
+		for _, e := range targets {
+			b, ok := bins[agentFileFor(e)]
+			switch {
+			case !ok:
+				missing++
+				skipped++
+			case e.Info.AgentSHA256 == b.SHA256:
+				skipped++ // already runs this build
+			default:
+				jobs = append(jobs, JobSpec{e.ID, proto.UpdateAgentParams{File: b.Name, SHA256: b.SHA256}})
+			}
+		}
+		if len(jobs) == 0 && missing > 0 {
+			httpError(w, http.StatusBadRequest, fmt.Sprintf("no agent binary for %d targeted endpoint(s) in %s", missing, filepath.Clean(s.opt.AgentsDir)))
+			return
+		}
+		params = struct{}{}
 	default:
 		httpError(w, http.StatusBadRequest, "unknown action kind")
 		return
@@ -548,7 +571,9 @@ func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
 
 	if len(jobs) == 0 {
 		msg := "no endpoints match the target"
-		if skipped > 0 {
+		if skipped > 0 && req.Kind == proto.JobUpdateAgent {
+			msg = fmt.Sprintf("all %d targeted agent(s) are up to date", skipped)
+		} else if skipped > 0 {
 			msg = fmt.Sprintf("none of the %d targeted endpoint(s) need these updates", skipped)
 		}
 		httpError(w, http.StatusBadRequest, msg)
@@ -738,6 +763,22 @@ func (s *Server) availableAgents() []string {
 	return out
 }
 
+// outdatedAgents counts endpoints that would get a different agent binary.
+func (s *Server) outdatedAgents() int {
+	eps, err := s.st.Endpoints(s.onlineAfter(), false)
+	if err != nil {
+		return 0
+	}
+	s.markAgentUpdates(eps...)
+	n := 0
+	for _, e := range eps {
+		if e.AgentUpdate {
+			n++
+		}
+	}
+	return n
+}
+
 func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 	tok, _ := s.st.Setting("enroll_token")
 	u := s.publicURL(r)
@@ -746,6 +787,7 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 		"server_url":       u,
 		"checkin_interval": int(s.opt.CheckinInterval.Seconds()),
 		"agents":           s.availableAgents(),
+		"outdated_agents":  s.outdatedAgents(),
 		"agents_dir":       filepath.Clean(s.opt.AgentsDir),
 		"install": map[string]string{
 			"linux":      fmt.Sprintf("curl -fsSL %s/install.sh | sudo sh -s -- %s", u, tok),
