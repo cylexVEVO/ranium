@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"os"
+	"runtime"
 	"testing"
 	"time"
 
@@ -50,6 +51,9 @@ func TestProcSampler(t *testing.T) {
 }
 
 func TestCleanProcName(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("names are only rebuilt from the command line on Linux")
+	}
 	for in, want := range map[string]string{
 		"nginx":       "nginx",
 		"Web Content": "Web Content",
