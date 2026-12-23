@@ -225,6 +225,43 @@ document.addEventListener('click', (ev) => {
   if (b) { ev.preventDefault(); ev.stopPropagation(); showJob(b.dataset.job); }
 });
 
+// A toast that follows a dispatched action: it stays up until every job has
+// reached a final status, shows the outcome briefly, then goes away.
+const trackers = new Set(); // dismiss functions of the toasts on screen
+function trackAction(action, extra = '') {
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.innerHTML = `<span class="toast-ico">${icon('busy', 'spin')}</span><span class="toast-msg"><a href="#/actions/${action.id}">${esc(action.name)}</a>${esc(extra)}<span class="faint small"></span></span>
+    <button class="btn btn-ghost btn-sm" type="button" aria-label="Dismiss">${icon('close')}</button>`;
+  const text = $('.small', el);
+  let stop = () => {}, timer, gone = false;
+  const dismiss = () => { gone = true; stop(); clearTimeout(timer); el.remove(); trackers.delete(dismiss); };
+  const show = (a) => {
+    const c = a.counts || {}, msg = progressText(a);
+    if (text.textContent !== msg) text.textContent = msg; // announced by aria-live, so only on change
+    if (c.pending || c.queued || c.running) return;
+    stop();
+    const bad = c.failed || c.expired, kind = bad ? 'error' : c.cancelled ? '' : 'ok';
+    if (kind) el.classList.add(kind);
+    $('.toast-ico', el).innerHTML = icon(bad ? 'fail' : c.cancelled ? 'skip' : 'ok');
+    timer = setTimeout(dismiss, bad ? 7000 : 4000);
+  };
+  $('button', el).addEventListener('click', dismiss);
+  trackers.add(dismiss);
+  show(action);
+  $('#toasts').append(el);
+  stop = poller(async () => {
+    try {
+      const { action: a } = await get(`/api/actions/${action.id}`);
+      if (!gone) show(a);
+    } catch (e) {
+      // Ride out network trouble; give up only if the action no longer exists.
+      if (e instanceof ApiError && e.message === 'action not found') dismiss();
+      else throw e;
+    }
+  }, 2000);
+}
+
 // Create-action flow shared by endpoints, endpoint detail and patching views.
 async function createAction(req, { quiet = false } = {}) {
   try {
@@ -232,7 +269,8 @@ async function createAction(req, { quiet = false } = {}) {
     if (!quiet) {
       const why = req.kind === 'update_agent' ? 'already up to date' : 'nothing to install';
       const extra = r.skipped ? ` (${r.skipped} endpoint(s) skipped: ${why})` : '';
-      toast(`Action #${r.action.id} queued for ${r.action.total} endpoint(s)${extra}`, 'ok');
+      if (r.action.not_before > Date.now() / 1000) toast(`Action #${r.action.id} scheduled for ${fmtTime(r.action.not_before)} on ${r.action.total} endpoint(s)${extra}`, 'ok');
+      else trackAction(r.action, extra);
     }
     return r.action;
   } catch (e) { toast(e.message, 'error'); return null; }
@@ -1236,6 +1274,7 @@ function viewSettings(el) {
 function showLogin() {
   if (current && current.cleanup) current.cleanup();
   current = null;
+  trackers.forEach((dismiss) => dismiss());
   $('#shell').hidden = true;
   $('#login').hidden = false;
   $('#login input[name=password]').focus();

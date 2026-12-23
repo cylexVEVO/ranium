@@ -363,6 +363,10 @@ pre.output { margin: 0; background: #101010; color: #dedede; border: 1px solid v
 .toast .i { margin-top: 2px; color: var(--accent); }
 .toast.error .i { color: var(--critical-ink); }
 .toast.ok .i { color: var(--done); }
+.toast-msg { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.toast-msg .small { display: block; }
+.toast .btn { margin: -4px -8px -4px 0; padding: 0 6px; }
+.toast .btn .i { margin: 0; color: inherit; }
 
 /* live processes */
 .proc-table td { padding-top: 6px; padding-bottom: 6px; }
