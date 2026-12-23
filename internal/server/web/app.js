@@ -6,6 +6,29 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+// Line icons on a 16px grid; .i in style.css sets size and stroke.
+const ICONS = {
+  check: '<path d="m3.5 8.5 3 3 6-7"/>',
+  ok: '<circle cx="8" cy="8" r="6"/><path d="m5.5 8.2 1.8 1.8 3.2-3.6"/>',
+  fail: '<circle cx="8" cy="8" r="6"/><path d="m6 6 4 4M10 6l-4 4"/>',
+  busy: '<path d="M8 2a6 6 0 1 1-6 6"/>',
+  queued: '<circle cx="8" cy="8" r="6"/><path d="M8 4.8V8l2.2 1.4"/>',
+  wait: '<circle cx="8" cy="8" r="6"/><path d="M6.5 6v4M9.5 6v4"/>',
+  skip: '<circle cx="8" cy="8" r="6"/><path d="M5.5 8h5"/>',
+  expired: '<path d="M4.5 2.5h7M4.5 13.5h7M5.5 2.5c0 3 5 4 5 5.5s-5 2.5-5 5.5M10.5 2.5c0 3-5 4-5 5.5s5 2.5 5 5.5"/>',
+  shield: '<path d="M8 2 3.5 4v3.5c0 3 2 5.2 4.5 6.5 2.5-1.300 4.5-3.5 4.5-6.5V4z"/>',
+  restart: '<path d="M13 8a5 5 0 1 1-1.5-3.5L13 6M13 2.5V6H9.5"/>',
+  close: '<path d="m4 4 8 8M12 4l-8 8"/>',
+  caret: '<path d="m6 4 4 4-4 4"/>',
+  up: '<path d="M8 13V3M4 7l4-4 4 4"/>',
+  down: '<path d="M8 3v10M4 9l4 4 4-4"/>',
+  refresh: '<path d="M2.5 7a5.6 5.6 0 0 1 10-2.5l1 1.3M13.5 2.5v3.3h-3.3M13.5 9a5.6 5.6 0 0 1-10 2.5l-1-1.3M2.5 13.5v-3.3h3.3"/>',
+  tag: '<path d="M2.5 2.5h5l6 6-5 5-6-6zM5.5 5.5v.1"/>',
+  more: '<path d="M3.5 8h.1M8 8h.1M12.5 8h.1" stroke-width="2.5"/>',
+  info: '<circle cx="8" cy="8" r="6"/><path d="M8 7.5V11M8 5v.1"/>',
+};
+const icon = (name, cls = '') => `<svg class="i ${cls}" viewBox="0 0 16 16" aria-hidden="true">${ICONS[name]}</svg>`;
+
 class ApiError extends Error {}
 
 async function api(method, path, body) {
@@ -23,7 +46,7 @@ const post = (p, b = {}) => api('POST', p, b);
 function toast(msg, kind = '') {
   const el = document.createElement('div');
   el.className = `toast ${kind}`;
-  el.textContent = msg;
+  el.innerHTML = `${icon(kind === 'error' ? 'fail' : kind === 'ok' ? 'ok' : 'info')}<span>${esc(msg)}</span>`;
   $('#toasts').append(el);
   setTimeout(() => el.remove(), kind === 'error' ? 7000 : 4000);
 }
@@ -63,27 +86,31 @@ function osLabel(info = {}) {
 }
 const onlinePill = (e) => (e.online
   ? '<span class="pill"><span class="dot good"></span>Online</span>'
-  : `<span class="pill faint" title="Last seen ${esc(fmtTime(e.last_seen))}"><span class="dot"></span>Offline</span>`);
+  : `<span class="pill faint" title="Last seen ${esc(fmtTime(e.last_seen))}"><span class="dot"></span>Offline ${esc(ago(e.last_seen))}</span>`);
 
 function meter(v) {
-  const cls = v >= 90 ? 'crit' : v >= 75 ? 'warn' : '';
+  const cls = level(v);
   return `<div class="meter ${cls}"><div class="bar"><i style="width:${Math.min(100, Math.max(0, v || 0))}%"></i></div><span class="v">${fmtPct(v)}</span></div>`;
 }
 const maxDisk = (m) => Math.max(0, ...((m && m.disks) || []).map((d) => d.percent));
 
-const SEV = { critical: ['critical', '▲'], important: ['serious', '▲'], moderate: ['warning', '●'], low: ['', '●'] };
+const SEV = { critical: 'critical', important: 'serious', moderate: 'warning', low: '' };
 function sevBadge(sev, security) {
-  const [cls, ico] = SEV[sev] || ['', ''];
-  const parts = [];
-  if (sev && sev !== 'unspecified') parts.push(`<span class="badge ${cls}"><span class="ico">${ico}</span>${esc(titleCase(sev))}</span>`);
-  if (security) parts.push('<span class="badge info">Security</span>');
-  if (!parts.length) parts.push('<span class="faint">–</span>');
-  return parts.join(' ');
+  const known = sev && sev !== 'unspecified';
+  if (!known && !security) return '<span class="faint">–</span>';
+  // Two fixed columns, so the security marks line up whatever the severity.
+  return `<span class="sev">${known ? `<span class="badge ${SEV[sev] || ''}">${esc(titleCase(sev))}</span>` : '<span></span>'}${security ? `<span class="sec-mark">${icon('shield')}Security</span>` : ''}</span>`;
 }
 
-const STATUS_ICO = { succeeded: '✓', failed: '✕', running: '<span class="spin">◠</span>', queued: '…', pending: '◷', cancelled: '–', expired: '⏱' };
+const STATUS_ICO = { succeeded: 'ok', failed: 'fail', running: 'busy', queued: 'queued', pending: 'wait', cancelled: 'skip', expired: 'expired' };
 const STATUS_LABEL = { pending: 'Waiting' }; // pending = held for a later rollout wave
-const statusPill = (s) => `<span class="status ${esc(s)}"><span class="ico">${STATUS_ICO[s] || ''}</span>${esc(STATUS_LABEL[s] || titleCase(s))}</span>`;
+const statusPill = (s) => `<span class="status ${esc(s)}">${STATUS_ICO[s] ? icon(STATUS_ICO[s], s === 'running' ? 'spin' : '') : ''}${esc(STATUS_LABEL[s] || titleCase(s))}</span>`;
+const statHTML = (l, v) => `<div class="stat"><div class="label">${l}</div><div class="value">${v}</div></div>`;
+const kpiHTML = ({ label, value, foot = '', href, tone = '', cls = '' }) => {
+  const tag = href ? 'a' : 'div';
+  return `<${tag} class="kpi ${tone} ${cls}"${href ? ` href="${href}"` : ''}><div class="value">${value}</div><div class="label">${label}</div>${foot ? `<div class="foot">${foot}</div>` : ''}</${tag}>`;
+};
+const sortMark = (dir) => icon(dir < 0 ? 'down' : 'up');
 
 function progressBar(counts = {}, total = 0) {
   if (!total) return '<div class="progress"></div>';
@@ -100,12 +127,12 @@ function progressText(a) {
   if (c.pending) bits.push(`${c.pending} waiting`);
   if (c.expired) bits.push(`${c.expired} expired`);
   if (c.cancelled) bits.push(`${c.cancelled} cancelled`);
-  return bits.join(' · ');
+  return bits.join(', ');
 }
 const KIND_LABEL = { patch: 'Patch', scan: 'Scan', reboot: 'Reboot', sensor: 'Question', update_agent: 'Agent update' };
 
 function copyButton(text) {
-  return `<button class="btn btn-sm" data-copy="${esc(text)}" type="button">Copy</button>`;
+  return `<button class="btn" data-copy="${esc(text)}" type="button">Copy</button>`;
 }
 document.addEventListener('click', (ev) => {
   const b = ev.target.closest('[data-copy]');
@@ -113,11 +140,34 @@ document.addEventListener('click', (ev) => {
   navigator.clipboard.writeText(b.dataset.copy).then(() => toast('Copied to clipboard', 'ok'), () => toast('Copy failed', 'error'));
 });
 
+// Dropdown: a .menu-wrap holding its toggle button followed by a .menu.
+function initMenu(wrap) {
+  const btn = $('button', wrap), menu = $('.menu', wrap);
+  const items = () => $$('[role=menuitem]', menu).filter((b) => !b.hidden);
+  const outside = (e) => { if (!wrap.contains(e.target)) toggle(false); };
+  const toggle = (open) => {
+    menu.hidden = !open;
+    btn.setAttribute('aria-expanded', open);
+    document[open ? 'addEventListener' : 'removeEventListener']('pointerdown', outside);
+  };
+  btn.addEventListener('click', () => { toggle(menu.hidden); if (!menu.hidden) items()[0].focus(); });
+  menu.addEventListener('click', () => { toggle(false); btn.focus(); });
+  wrap.addEventListener('focusout', (e) => { if (e.relatedTarget && !wrap.contains(e.relatedTarget)) toggle(false); });
+  wrap.addEventListener('keydown', (e) => {
+    if (menu.hidden) return;
+    const all = items(), at = all.indexOf(document.activeElement);
+    const next = { ArrowDown: (at + 1) % all.length, ArrowUp: (at - 1 + all.length) % all.length, Home: 0, End: all.length - 1 }[e.key];
+    if (next !== undefined) { e.preventDefault(); all[next].focus(); }
+    if (e.key === 'Escape') { toggle(false); btn.focus(); }
+  });
+  return () => document.removeEventListener('pointerdown', outside);
+}
+
 // ---------------------------------------------------------------- modal
 function modal({ title, body, foot = '', wide = false, onMount }) {
   const root = $('#modal-root');
   root.innerHTML = `<div class="modal-backdrop"><div class="modal ${wide ? 'wide' : ''}" role="dialog" aria-modal="true">
-    <div class="modal-head"><h2>${esc(title)}</h2><button class="btn btn-ghost btn-sm" data-close type="button" aria-label="Close">✕</button></div>
+    <div class="modal-head"><h2>${esc(title)}</h2><button class="btn btn-ghost btn-sm" data-close type="button" aria-label="Close">${icon('close')}</button></div>
     <div class="modal-body">${body}</div>${foot ? `<div class="modal-foot">${foot}</div>` : ''}</div></div>`;
   const el = $('.modal', root);
   let cleanup = null;
@@ -154,7 +204,7 @@ function showJob(id) {
       const load = async () => {
         try {
           const j = await get(`/api/jobs/${id}`);
-          $('.job-meta', el).innerHTML = `${statusPill(j.status)} &nbsp; <strong>${esc(j.action_name)}</strong> on <a href="#/endpoints/${esc(j.endpoint_id)}">${esc(j.hostname)}</a>
+          $('.job-meta', el).innerHTML = `${statusPill(j.status)} &nbsp; <strong style="color:var(--text)">${esc(j.action_name)}</strong> on <a href="#/endpoints/${esc(j.endpoint_id)}">${esc(j.hostname)}</a>
             <span class="faint"> · started ${esc(fmtTime(j.started_at))}${j.finished_at ? ` · finished ${esc(fmtTime(j.finished_at))}` : ''}</span>`;
           const pre = $('pre', el);
           const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
@@ -311,11 +361,18 @@ const routes = [
 // Shared cross-view state (e.g. endpoints selected for a question).
 const handoff = { questionTargets: null };
 
+function setMenu(open) {
+  $('#mast').classList.toggle('open', open);
+  $('#menu-toggle').setAttribute('aria-expanded', open);
+}
+$('#menu-toggle').addEventListener('click', () => setMenu(!$('#mast').classList.contains('open')));
+
 function route() {
   if (current && current.cleanup) current.cleanup();
   current = null;
   $('#modal-root').innerHTML = '';
   $('#tooltip').hidden = true;
+  setMenu(false);
   const path = location.hash.replace(/^#/, '').split('?')[0] || '/';
   for (const [re, nav, fn] of routes) {
     const m = path.match(re);
@@ -328,7 +385,7 @@ function route() {
       return;
     }
   }
-  $('#view').innerHTML = '<div class="empty"><strong>Not found</strong><a href="#/">Back to dashboard</a></div>';
+  $('#view').innerHTML = '<div class="body empty"><strong>Not found</strong><a href="#/">Back to dashboard</a></div>';
 }
 
 // poller runs fn now and every `ms` while the view is mounted.
@@ -348,23 +405,51 @@ function rangeSeg(cur) {
 }
 
 // ---------------------------------------------------------------- dashboard
+// Each strip plots one reading for every endpoint; the strips share one x axis,
+// so a machine is the same column in all three.
+const STRIPS = [['cpu', 'CPU'], ['mem', 'Memory'], ['disk', 'Fullest disk']];
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const level = (v) => (v >= 90 ? 'crit' : v >= 75 ? 'warn' : '');
+
 function viewDashboard(el) {
   let range = 86400;
-  el.innerHTML = `<div class="page-head"><h1>Dashboard</h1><span class="sub" id="d-sub"></span></div>
-    <div class="kpis" id="d-kpis"></div>
-    <div class="grid g2" style="margin-bottom:16px">
-      <div class="card"><div class="card-head"><h2>Fleet CPU</h2><span class="spacer"></span><span class="muted" style="font-size:12px">average across endpoints</span></div><div id="c-cpu"></div></div>
-      <div class="card"><div class="card-head"><h2>Fleet memory</h2><span class="spacer"></span>${rangeSeg(range)}</div><div id="c-mem"></div></div>
-    </div>
-    <div class="grid g3" style="margin-bottom:16px">
-      <div class="card"><h2>Highest CPU</h2><div class="rank" id="t-cpu"></div></div>
-      <div class="card"><h2>Highest memory</h2><div class="rank" id="t-mem"></div></div>
-      <div class="card"><h2>Fullest disk</h2><div class="rank" id="t-disk"></div></div>
-    </div>
-    <div class="grid g2">
-      <div class="card"><h2>Operating systems</h2><div class="stack" id="d-os" style="gap:8px"></div></div>
-      <div class="card"><div class="card-head"><h2>Recent actions</h2><span class="spacer"></span><a href="#/actions">View all</a></div><div id="d-actions"></div></div>
-    </div>`;
+  let fleet = [];
+  el.innerHTML = `<div class="band"><h1 id="d-title" class="finding">&nbsp;</h1><div class="facts" id="d-facts"></div><div id="d-plate"></div></div>
+    <div class="body">
+    <section><div class="card-head"><h2>Fleet average</h2><span class="spacer"></span>${rangeSeg(range)}</div>
+      <div class="grid g2 roomy">
+        <div><div class="chart-title"><strong>CPU</strong><span class="now" id="n-cpu"></span></div><div id="c-cpu"></div></div>
+        <div><div class="chart-title"><strong>Memory</strong><span class="now" id="n-mem"></span></div><div id="c-mem"></div></div>
+      </div></section>
+    <div class="grid main-side roomy">
+      <section><div class="card-head"><h2>Recent actions</h2><span class="spacer"></span><a href="#/actions">View all</a></div><div id="d-actions"></div></section>
+      <section><div class="card-head"><h2>Operating systems</h2></div><div class="rank" id="d-os"></div></section>
+    </div></div>`;
+
+  const plate = $('#d-plate'), tip = $('#tooltip');
+  plate.addEventListener('mousemove', (ev) => {
+    const col = ev.target.closest('[data-col]');
+    $$('.col.on', plate).forEach((c) => c.classList.remove('on'));
+    if (!col) { tip.hidden = true; return; }
+    const e = fleet[+col.dataset.col];
+    if (!e) return;
+    $$(`[data-col="${col.dataset.col}"]`, plate).forEach((c) => c.classList.add('on'));
+    tip.innerHTML = `<div class="t">${esc(e.hostname)}</div>${e.online ? STRIPS.map(([k, l]) => `<div class="r"><span>${l}</span><b>${fmtPct(e.v[k])}</b></div>`).join('') : `Offline, last seen ${esc(ago(e.last_seen))}`}`;
+    tip.hidden = false;
+    tip.style.left = `${Math.min(window.innerWidth - tip.offsetWidth - 8, ev.clientX + 14)}px`;
+    tip.style.top = `${ev.clientY + 16}px`;
+  });
+  plate.addEventListener('mouseleave', () => { tip.hidden = true; $$('.col.on', plate).forEach((c) => c.classList.remove('on')); });
+
+  const drawPlate = () => {
+    const strip = ([k, label], row) => {
+      const top = fleet.filter((e) => e.online).sort((a, b) => b.v[k] - a.v[k]).slice(0, 3);
+      return `<div class="strip-row"><div class="strip-name">${label}</div>
+        <div class="cols">${fleet.map((e, i) => `<a class="col" data-col="${i}" href="#/endpoints/${esc(e.id)}" ${row ? 'tabindex="-1" aria-hidden="true"' : `aria-label="${esc(e.hostname)}${e.online ? `: ${STRIPS.map(([x, l]) => `${l} ${fmtPct(e.v[x])}`).join(', ')}` : ', offline'}"`}>${e.online ? `<i class="${level(e.v[k])}" style="height:${Math.max(1, Math.min(100, e.v[k]))}%"></i>` : '<i class="off"></i>'}</a>`).join('')}</div>
+        <div class="peaks">${top.map((e) => `<a href="#/endpoints/${esc(e.id)}"><span>${esc(e.hostname)}</span><b class="${level(e.v[k])}">${fmtPct(e.v[k])}</b></a>`).join('')}</div></div>`;
+    };
+    plate.innerHTML = `<div class="plate">${STRIPS.map(strip).join('')}${fleet.length <= 40 ? `<div class="strip-row axis" aria-hidden="true"><div></div><div class="cols">${fleet.map((e) => `<span class="${e.online ? '' : 'off'}">${esc(e.hostname)}</span>`).join('')}</div><div></div></div>` : ''}</div>`;
+  };
 
   $('.seg', el).addEventListener('click', (e) => {
     const b = e.target.closest('[data-range]');
@@ -374,37 +459,39 @@ function viewDashboard(el) {
     loadCharts();
   });
 
-  const rankList = (rows) => (rows.length ? rows.map((r) => `<div class="rank-row"><a href="#/endpoints/${esc(r.id)}">${esc(r.hostname)}</a>${meter(r.value)}</div>`).join('')
-    : '<div class="faint">No online endpoints</div>');
-
   const loadSummary = async () => {
-    const s = await get('/api/summary');
+    const [s, eps] = await Promise.all([get('/api/summary'), get('/api/endpoints')]);
+    fleet = eps.map((e) => ({ ...e, v: { cpu: e.metrics?.cpu_percent || 0, mem: e.metrics?.mem_percent || 0, disk: maxDisk(e.metrics) } }))
+      .sort((a, b) => a.hostname.localeCompare(b.hostname));
     if (!s.total) {
-      $('#d-kpis').innerHTML = '';
-      $('#d-sub').textContent = '';
-      $('#d-kpis').innerHTML = `<div class="card" style="grid-column:1/-1"><div class="empty"><strong>No endpoints yet</strong>Install the agent on a machine to start monitoring it. <a href="#/settings">Get the install command →</a></div></div>`;
+      $('#d-title').textContent = 'No endpoints yet';
+      $('#d-facts').innerHTML = '<span>Install the agent on a machine to start monitoring it.</span><a href="#/settings">Get the install command</a>';
+      plate.innerHTML = '';
     } else {
-      $('#d-sub').textContent = `${s.online} of ${s.total} endpoints online`;
-      $('#d-kpis').innerHTML = `
-        <a class="kpi" href="#/endpoints"><div class="label">Endpoints online</div><div class="value">${s.online}<small> / ${s.total}</small></div><div class="foot">${s.total - s.online} offline</div></a>
-        <a class="kpi" href="#/patches"><div class="label">Security updates pending</div><div class="value">${s.security_updates}</div><div class="foot">on ${s.needs_security} endpoint${s.needs_security === 1 ? '' : 's'}</div></a>
-        <a class="kpi" href="#/patches"><div class="label">Endpoints needing patches</div><div class="value">${s.needs_updates}</div><div class="foot">${s.total_updates} updates in total</div></a>
-        <a class="kpi" href="#/endpoints?filter=reboot"><div class="label">Reboot pending</div><div class="value">${s.reboot_required}</div><div class="foot">to finish installing updates</div></a>
-        <a class="kpi" href="#/endpoints"><div class="label">Scan health</div><div class="value">${s.scan_errors + s.stale_scans}</div><div class="foot">${s.scan_errors} failed · ${s.stale_scans} older than 24h</div></a>`;
+      $('#d-title').textContent = s.security_updates
+        ? `${plural(s.security_updates, 'security update')} waiting on ${plural(s.needs_security, 'endpoint')}`
+        : s.needs_updates ? `No security updates waiting; ${plural(s.needs_updates, 'endpoint')} can be patched` : 'Every endpoint is up to date';
+      const bad = s.scan_errors + s.stale_scans;
+      const fact = (href, big, text, tone = '') => `<a href="${href}" class="${tone}"><b>${big}</b> ${text}</a>`;
+      $('#d-facts').innerHTML = fact('#/endpoints', `${s.online} of ${s.total}`, 'online')
+        + fact('#/patches', s.total_updates, `${s.total_updates === 1 ? 'update' : 'updates'} on ${plural(s.needs_updates, 'endpoint')}`)
+        + fact('#/endpoints?filter=reboot', s.reboot_required, 'waiting to reboot')
+        + fact('#/endpoints', bad, bad ? `scan ${bad === 1 ? 'problem' : 'problems'} (${s.scan_errors} failed, ${s.stale_scans} older than 24h)` : 'scan problems', bad ? 'alert' : '');
+      if (!plate.contains(document.activeElement)) drawPlate();
     }
-    $('#t-cpu').innerHTML = rankList(s.top_cpu);
-    $('#t-mem').innerHTML = rankList(s.top_mem);
-    $('#t-disk').innerHTML = rankList(s.top_disk);
     const maxOS = Math.max(1, ...s.platforms.map((p) => p.count));
     $('#d-os').innerHTML = s.platforms.length ? s.platforms.map((p) => `<div class="hbar"><span>${esc(p.name)}</span><div class="track"><i style="width:${(p.count / maxOS) * 100}%"></i></div><span class="n">${p.count}</span></div>`).join('')
       : '<div class="faint">No data</div>';
-    $('#d-actions').innerHTML = s.recent_actions.length ? `<div class="table-wrap" style="margin:0 -18px -16px;border:0;border-radius:0"><table><tbody>${s.recent_actions.map((a) => `
-      <tr class="clickable" data-href="#/actions/${a.id}"><td><strong>${esc(a.name)}</strong><div class="faint" style="font-size:12px">${esc(a.target)} · ${ago(a.created_at)}</div></td>
-      <td style="width:40%">${progressBar(a.counts, a.total)}<div class="faint" style="font-size:12px;margin-top:4px">${esc(progressText(a))}</div></td></tr>`).join('')}</tbody></table></div>`
+    $('#d-actions').innerHTML = s.recent_actions.length ? `<div class="table-wrap"><table><tbody>${s.recent_actions.map((a) => `
+      <tr class="clickable" data-href="#/actions/${a.id}"><td><strong>${esc(a.name)}</strong><div class="faint small">${esc(a.target)}, ${ago(a.created_at)}</div></td>
+      <td style="width:40%">${progressBar(a.counts, a.total)}<div class="faint small">${esc(progressText(a))}</div></td></tr>`).join('')}</tbody></table></div>`
       : '<div class="faint">No actions yet</div>';
   };
   const loadCharts = async () => {
+    const last = (pts, k) => (pts.length ? fmtPct(pts[pts.length - 1][k]) : '');
     const m = await get(`/api/fleet/metrics?range=${range}`);
+    $('#n-cpu').textContent = last(m.points, 'cpu');
+    $('#n-mem').textContent = last(m.points, 'mem');
     lineChart($('#c-cpu'), m.points, [{ key: 'cpu', label: 'CPU', color: 'var(--series-1)' }], { range, max: 100, unit: '%' });
     lineChart($('#c-mem'), m.points, [{ key: 'mem', label: 'Memory', color: 'var(--series-1)' }], { range, max: 100, unit: '%' });
   };
@@ -422,8 +509,8 @@ document.addEventListener('click', (ev) => {
 function viewEndpoints(el) {
   const qs = new URLSearchParams(location.hash.split('?')[1] || '');
   const st = { list: [], selected: new Set(), q: '', os: '', pm: '', tag: '', status: qs.get('filter') || '', sort: 'hostname', dir: 1 };
-  el.innerHTML = `<div class="page-head"><h1>Endpoints</h1><span class="sub" id="e-count"></span></div>
-    <div class="toolbar">
+  el.innerHTML = `<div class="band"><div class="page-head"><h1>Endpoints</h1><span class="sub" id="e-count"></span></div></div>
+    <div class="body"><div class="toolbar">
       <input class="search" type="search" placeholder="Search hostname, IP, OS…" id="f-q">
       <select id="f-status"><option value="">All statuses</option><option value="online">Online</option><option value="offline">Offline</option><option value="updates">Needs updates</option><option value="security">Needs security updates</option><option value="reboot">Reboot pending</option><option value="agent">Agent update available</option></select>
       <select id="f-os"><option value="">All OS</option><option value="linux">Linux</option><option value="windows">Windows</option></select>
@@ -432,21 +519,20 @@ function viewEndpoints(el) {
     </div>
     <div class="selbar" id="selbar" hidden>
       <strong id="sel-n"></strong>
-      <button class="btn btn-sm" data-act="scan" type="button">Scan for updates</button>
       <button class="btn btn-sm btn-primary" data-act="patch" type="button">Deploy patches…</button>
+      <button class="btn btn-sm" data-act="scan" type="button">Scan for updates</button>
       <button class="btn btn-sm" data-act="ask" type="button">Ask a question…</button>
       <button class="btn btn-sm" data-act="tag" type="button">Tag…</button>
       <button class="btn btn-sm" data-act="update_agent" type="button">Update agent…</button>
       <button class="btn btn-sm btn-danger" data-act="reboot" type="button">Reboot…</button>
-      <span class="spacer" style="flex:1"></span>
-      <button class="btn btn-sm btn-ghost" data-act="clear" type="button">Clear selection</button>
+      <button class="btn btn-sm btn-ghost" data-act="clear" type="button" aria-label="Clear selection" title="Clear selection">${icon('close')}</button>
     </div>
     <div class="table-wrap"><table>
       <thead><tr><th class="check"><input type="checkbox" id="sel-all" aria-label="Select all"></th>
-        <th class="sortable" data-sort="status">Status</th><th class="sortable" data-sort="hostname">Hostname</th><th class="sortable" data-sort="os">Operating system</th><th>IP address</th>
-        <th class="sortable" data-sort="cpu">CPU</th><th class="sortable" data-sort="mem">Memory</th><th class="sortable" data-sort="disk">Disk</th>
-        <th class="sortable" data-sort="updates">Updates</th><th class="sortable" data-sort="seen">Last seen</th></tr></thead>
-      <tbody id="e-body"></tbody></table></div>`;
+        <th class="sortable" data-sort="hostname">Hostname</th><th class="sortable" data-sort="status">Status</th><th class="sortable hide-sm" data-sort="os">Operating system</th><th class="hide-md">IP address</th>
+        <th class="sortable hide-sm" data-sort="cpu">CPU</th><th class="sortable hide-sm" data-sort="mem">Memory</th><th class="sortable hide-sm" data-sort="disk">Disk</th>
+        <th class="sortable" data-sort="updates">Updates</th></tr></thead>
+      <tbody id="e-body"></tbody></table></div></div>`;
   $('#f-status').value = st.status;
 
   const filtered = () => {
@@ -468,14 +554,20 @@ function viewEndpoints(el) {
     });
   };
   const sortKey = {
-    status: (e) => (e.online ? 0 : 1), hostname: (e) => e.hostname.toLowerCase(), os: (e) => osLabel(e.info).toLowerCase(),
+    status: (e) => (e.online ? 0 : Date.now() / 1000 - e.last_seen), hostname: (e) => e.hostname.toLowerCase(), os: (e) => osLabel(e.info).toLowerCase(),
     cpu: (e) => -e.metrics.cpu_percent || 0, mem: (e) => -e.metrics.mem_percent || 0, disk: (e) => -maxDisk(e.metrics),
-    updates: (e) => -(e.security_count * 1000 + e.update_count), seen: (e) => -e.last_seen,
+    updates: (e) => -(e.security_count * 1000 + e.update_count),
   };
 
   const render = () => {
     const rows = filtered().sort((a, b) => { const x = sortKey[st.sort](a), y = sortKey[st.sort](b); return (x < y ? -1 : x > y ? 1 : 0) * st.dir; });
-    $('#e-count').textContent = `${st.list.filter((e) => e.online).length} online · ${st.list.length} total`;
+    $('#e-count').textContent = `${st.list.filter((e) => e.online).length} online, ${st.list.length} total`;
+    $$('th[data-sort]', el).forEach((th) => {
+      const on = th.dataset.sort === st.sort;
+      if (!th.dataset.label) th.dataset.label = th.textContent;
+      th.innerHTML = th.dataset.label + (on ? sortMark(-st.dir) : '');
+      on ? th.setAttribute('aria-sort', st.dir > 0 ? 'ascending' : 'descending') : th.removeAttribute('aria-sort');
+    });
     // Drop selections that no longer exist.
     const ids = new Set(st.list.map((e) => e.id));
     [...st.selected].forEach((id) => ids.has(id) || st.selected.delete(id));
@@ -483,27 +575,27 @@ function viewEndpoints(el) {
     $('#sel-n').textContent = `${st.selected.size} selected`;
     $('#sel-all').checked = rows.length > 0 && rows.every((e) => st.selected.has(e.id));
     if (!st.list.length) {
-      $('#e-body').innerHTML = `<tr><td colspan="10"><div class="empty"><strong>No endpoints have enrolled yet</strong>Install the agent from <a href="#/settings">Settings</a>; machines appear here within seconds.</div></td></tr>`;
+      $('#e-body').innerHTML = `<tr><td colspan="9"><div class="empty"><strong>No endpoints have enrolled yet</strong>Install the agent from <a href="#/settings">Settings</a>; machines appear here within seconds.</div></td></tr>`;
       return;
     }
-    if (!rows.length) { $('#e-body').innerHTML = '<tr><td colspan="10"><div class="empty">No endpoints match these filters.</div></td></tr>'; return; }
+    if (!rows.length) { $('#e-body').innerHTML = '<tr><td colspan="9"><div class="empty">No endpoints match these filters.</div></td></tr>'; return; }
     $('#e-body').innerHTML = rows.map((e) => {
       const m = e.metrics || {};
       const upd = e.update_count
-        ? `<span class="num">${e.update_count}</span>${e.security_count ? ` <span class="badge critical" title="Security updates"><span class="ico">▲</span>${e.security_count} sec</span>` : ''}`
-        : (e.scanned_at ? '<span class="pill" style="color:var(--good-ink)">✓ Up to date</span>' : '<span class="faint">Not scanned</span>');
-      return `<tr class="clickable" data-href="#/endpoints/${esc(e.id)}">
-        <td class="check"><input type="checkbox" data-sel="${esc(e.id)}" ${st.selected.has(e.id) ? 'checked' : ''} aria-label="Select ${esc(e.hostname)}"></td>
+        ? `<span class="num">${e.update_count}</span>${e.security_count ? `<span class="sec-count">${e.security_count} security</span>` : ''}`
+        : (e.scanned_at ? `<span class="pill good-text" style="gap:5px">${icon('check')}Up to date</span>` : '<span class="faint">Not scanned</span>');
+      const under = `${e.reboot_required ? `<span class="badge warning">${icon('restart')}Reboot</span>` : ''}${e.agent_update_available ? '<span class="badge info" title="This server distributes a different agent build">Agent update</span>' : ''}${e.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join('')}`;
+      const on = st.selected.has(e.id);
+      return `<tr class="clickable ${on ? 'sel' : ''}" data-href="#/endpoints/${esc(e.id)}">
+        <td class="check"><input type="checkbox" data-sel="${esc(e.id)}" ${on ? 'checked' : ''} aria-label="Select ${esc(e.hostname)}"></td>
+        <td><a class="name" href="#/endpoints/${esc(e.id)}">${esc(e.hostname)}</a>${under ? `<div class="under">${under}</div>` : ''}</td>
         <td>${onlinePill(e)}</td>
-        <td><a href="#/endpoints/${esc(e.id)}"><strong>${esc(e.hostname)}</strong></a>${e.reboot_required ? ' <span class="badge warning" title="Reboot pending"><span class="ico">⟳</span>Reboot</span>' : ''}${e.agent_update_available ? ' <span class="badge info" title="This server distributes a different agent build">Agent update</span>' : ''}
-          <div>${e.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join('')}</div></td>
-        <td class="nowrap">${esc(osLabel(e.info))}<div class="faint" style="font-size:12px">${esc(e.info.pkg_manager || '')} · ${esc(e.info.arch || '')}</div></td>
-        <td class="mono">${esc((e.info.ips || [])[0] || '–')}</td>
-        <td>${e.online ? meter(m.cpu_percent) : '<span class="faint">–</span>'}</td>
-        <td>${e.online ? meter(m.mem_percent) : '<span class="faint">–</span>'}</td>
-        <td>${meter(maxDisk(m))}</td>
-        <td class="nowrap">${upd}${e.scan_error ? ' <span class="badge critical" title="' + esc(e.scan_error) + '">Scan error</span>' : ''}</td>
-        <td class="nowrap faint">${ago(e.last_seen)}</td></tr>`;
+        <td class="hide-sm">${esc(osLabel(e.info))}<div class="faint small">${esc(e.info.pkg_manager || '')}, ${esc(e.info.arch || '')}</div></td>
+        <td class="mono hide-md">${esc((e.info.ips || [])[0] || '–')}</td>
+        <td class="hide-sm">${e.online ? meter(m.cpu_percent) : '<span class="faint">–</span>'}</td>
+        <td class="hide-sm">${e.online ? meter(m.mem_percent) : '<span class="faint">–</span>'}</td>
+        <td class="hide-sm">${meter(maxDisk(m))}</td>
+        <td class="nowrap upd">${upd}${e.scan_error ? ` <span class="badge critical" title="${esc(e.scan_error)}">Scan error</span>` : ''}</td></tr>`;
     }).join('');
   };
 
@@ -557,45 +649,53 @@ function viewEndpoints(el) {
 function viewEndpoint(el, id) {
   let range = 3600;
   const st = { ep: null, selected: new Set(), updFilter: '' };
-  el.innerHTML = '<div class="muted">Loading…</div>';
-  let mounted = false;
+  el.innerHTML = '<div class="band"><h1>&nbsp;</h1></div>';
+  let mounted = false, closeMenu = () => {};
 
   const mount = () => {
     el.innerHTML = `
-      <div class="crumb"><a href="#/endpoints">Endpoints</a> /</div>
-      <div class="page-head"><h1 id="ep-name"></h1><span id="ep-status"></span><span class="spacer"></span>
-        <div class="btn-group">
-          <button class="btn" data-act="scan" type="button">Scan now</button>
-          <button class="btn btn-primary" data-act="patch" type="button">Deploy patches…</button>
-          <button class="btn" data-act="tags" type="button">Tags…</button>
-          <button class="btn" data-act="update_agent" type="button" hidden>Update agent</button>
-          <button class="btn btn-danger" data-act="reboot" type="button">Reboot</button>
-          <button class="btn btn-ghost btn-danger" data-act="delete" type="button">Remove</button>
+      <div class="band">
+      <div class="page-head"><h1 id="ep-name"></h1><span id="ep-status" class="ep-meta"></span><span class="spacer"></span>
+        <div class="icon-group">
+          <button class="btn btn-ghost btn-icon" data-act="scan" type="button" aria-label="Scan for updates" title="Scan for updates">${icon('refresh')}</button>
+          <button class="btn btn-ghost btn-icon" data-act="tags" type="button" aria-label="Edit tags" title="Edit tags">${icon('tag')}</button>
+          <div class="menu-wrap" id="ep-menu">
+            <button class="btn btn-ghost btn-icon" type="button" aria-label="More actions" title="More actions" aria-haspopup="menu" aria-expanded="false">${icon('more')}</button>
+            <div class="menu" role="menu" hidden>
+              <button role="menuitem" data-act="patch" type="button">Deploy patches…</button>
+              <button role="menuitem" data-act="update_agent" type="button" hidden>Update agent…</button>
+              <button role="menuitem" data-act="reboot" type="button">Reboot…</button>
+              <hr>
+              <button role="menuitem" class="btn-danger" data-act="delete" type="button">Remove endpoint…</button>
+            </div>
+          </div>
         </div></div>
-      <div class="grid g3" style="margin-bottom:16px">
-        <div class="card"><h2>System</h2><dl class="kv" id="ep-info"></dl></div>
-        <div class="card" style="grid-column: span 2"><div class="card-head"><h2>Live</h2><span class="spacer"></span><span class="faint" id="ep-sampled" style="font-size:12px"></span></div>
-          <div class="stat-row" id="ep-live"></div>
-          <h3 style="margin-top:18px">Filesystems</h3><div id="ep-disks"></div></div>
+      <div id="ep-live"></div></div>
+      <div class="body">
+      <div class="grid main-side roomy">
+        <div class="panel"><div class="card-head"><h2>Performance</h2><span class="faint small" id="ep-sampled"></span><span class="spacer"></span>${rangeSeg(range)}</div>
+          <div class="grid g2 roomy" id="ep-charts">
+            <div><div class="chart-title"><strong>CPU</strong></div><div id="c-cpu"></div></div>
+            <div><div class="chart-title"><strong>Memory</strong></div><div id="c-mem"></div></div>
+            <div><div class="chart-title"><strong>Fullest filesystem</strong></div><div id="c-disk"></div></div>
+            <div><div class="chart-title"><strong>Network</strong><span class="legend"><span><i style="background:var(--series-1)"></i>Received</span><span><i style="background:var(--series-2)"></i>Sent</span></span></div><div id="c-net"></div></div>
+          </div></div>
+        <div class="panel"><h2>System</h2><dl class="kv" id="ep-info"></dl></div>
       </div>
-      <div class="card" style="margin-bottom:16px"><div class="card-head"><h2>Performance</h2><span class="spacer"></span>${rangeSeg(range)}</div>
-        <div class="grid g2" id="ep-charts">
-          <div><div class="chart-title"><strong>CPU</strong></div><div id="c-cpu"></div></div>
-          <div><div class="chart-title"><strong>Memory</strong></div><div id="c-mem"></div></div>
-          <div><div class="chart-title"><strong>Disk (fullest filesystem)</strong></div><div id="c-disk"></div></div>
-          <div><div class="chart-title"><strong>Network</strong><span class="legend"><span><i style="background:var(--series-1)"></i>Received</span><span><i style="background:var(--series-2)"></i>Sent</span></span></div><div id="c-net"></div></div>
-        </div></div>
-      <div class="card" style="margin-bottom:16px"><div class="card-head"><h2>Processes</h2><span class="faint" id="proc-meta" style="font-size:12px"></span><span class="spacer"></span>
-          <input type="search" placeholder="Filter processes…" id="proc-q" style="height:28px;width:200px" hidden>
+      <div class="panel"><h2>Filesystems</h2><div id="ep-disks"></div></div>
+      <div class="panel"><div class="card-head"><h2>Processes</h2><span class="faint small" id="proc-meta"></span><span class="spacer"></span>
+          <input type="search" placeholder="Filter processes…" id="proc-q" hidden>
           <button class="btn btn-sm btn-primary" id="proc-toggle" type="button">Start live view</button></div>
         <div id="proc-body"></div></div>
-      <div class="card" style="margin-bottom:16px"><div class="card-head"><h2 id="upd-title">Available updates</h2><span class="faint" id="upd-scan" style="font-size:12px"></span><span class="spacer"></span>
-          <input type="search" placeholder="Filter updates…" id="upd-q" style="height:28px;width:200px">
+      <div class="panel"><div class="card-head"><h2 id="upd-title">Available updates</h2><span class="faint small" id="upd-scan"></span><span class="spacer"></span>
+          <input type="search" placeholder="Filter updates…" id="upd-q">
           <button class="btn btn-sm btn-primary" data-act="install-selected" type="button" disabled>Install selected</button></div>
         <div id="upd-err"></div>
-        <div class="table-wrap"><table><thead><tr><th class="check"><input type="checkbox" id="upd-all" aria-label="Select all updates"></th><th>Update</th><th>Installed</th><th>Available</th><th>Severity</th><th>Source</th></tr></thead><tbody id="upd-body"></tbody></table></div></div>
-      <div class="card"><h2>Recent jobs</h2><div class="table-wrap"><table><thead><tr><th>Action</th><th>Status</th><th>Started</th><th>Duration</th><th></th></tr></thead><tbody id="ep-jobs"></tbody></table></div></div>`;
+        <div class="table-wrap"><table><thead><tr><th class="check"><input type="checkbox" id="upd-all" aria-label="Select all updates"></th><th>Update</th><th class="hide-sm">Installed</th><th>Available</th><th>Severity</th><th class="hide-sm">Source</th></tr></thead><tbody id="upd-body"></tbody></table></div></div>
+      <div class="panel"><h2>Recent jobs</h2><div class="table-wrap"><table><thead><tr><th>Action</th><th>Status</th><th>Started</th><th class="hide-sm">Duration</th><th></th></tr></thead><tbody id="ep-jobs"></tbody></table></div></div>
+      </div>`;
     mounted = true;
+    closeMenu = initMenu($('#ep-menu'));
     renderProcs();
     $('#proc-toggle').addEventListener('click', () => (live.on ? liveStop() : liveStart()));
     $('#proc-q').addEventListener('input', (e) => { live.q = e.target.value.toLowerCase(); renderProcs(); });
@@ -649,27 +749,27 @@ function viewEndpoint(el, id) {
     [...st.selected].forEach((x) => ids.has(x) || st.selected.delete(x));
     $('#upd-title').textContent = e.update_count ? `Available updates (${e.update_count}${e.security_count ? `, ${e.security_count} security` : ''})` : 'Available updates';
     $('#upd-scan').textContent = e.scanned_at ? `scanned ${ago(e.scanned_at)}` : 'not scanned yet';
-    $('#upd-err').innerHTML = e.scan_error ? `<div class="callout" style="margin-bottom:12px"><strong>Last scan failed:</strong> ${esc(e.scan_error)}</div>` : '';
+    $('#upd-err').innerHTML = e.scan_error ? `<div class="callout" style="margin-bottom:12px"><span><strong>Last scan failed:</strong> ${esc(e.scan_error)}</span></div>` : '';
     const btn = $('[data-act=install-selected]', el);
     btn.disabled = st.selected.size === 0;
     btn.textContent = st.selected.size ? `Install ${st.selected.size} selected` : 'Install selected';
     const rows = visibleUpdates();
     $('#upd-all').checked = rows.length > 0 && rows.every((u) => st.selected.has(u.id));
     if (!e.updates.length) {
-      $('#upd-body').innerHTML = `<tr><td colspan="6"><div class="empty">${e.scanned_at ? '<strong style="color:var(--good-ink)">✓ Up to date</strong>No updates available as of the last scan.' : 'Waiting for the first scan…'}</div></td></tr>`;
+      $('#upd-body').innerHTML = `<tr><td colspan="6"><div class="empty">${e.scanned_at ? '<strong class="good-text">Up to date</strong>No updates available as of the last scan.' : 'Waiting for the first scan…'}</div></td></tr>`;
       return;
     }
-    $('#upd-body').innerHTML = rows.map((u) => `<tr>
+    $('#upd-body').innerHTML = rows.map((u) => `<tr class="${st.selected.has(u.id) ? 'sel' : ''}">
       <td class="check"><input type="checkbox" data-upd="${esc(u.id)}" ${st.selected.has(u.id) ? 'checked' : ''} aria-label="Select ${esc(u.name)}"></td>
-      <td><strong>${esc(u.name)}</strong>${u.title && u.title !== u.name ? `<div class="faint" style="font-size:12px">${esc(u.title)}</div>` : ''}</td>
-      <td class="mono faint">${esc(u.current_version || '–')}</td><td class="mono">${esc(u.new_version || (u.size_bytes ? fmtBytes(u.size_bytes) : '–'))}</td>
-      <td class="nowrap">${sevBadge(u.severity, u.security)}</td><td class="faint" style="font-size:12.5px">${esc(u.repo || '')}</td></tr>`).join('');
+      <td><strong>${esc(u.name)}</strong>${u.title && u.title !== u.name ? `<div class="faint small">${esc(u.title)}</div>` : ''}</td>
+      <td class="mono faint hide-sm">${esc(u.current_version || '–')}</td><td class="mono">${esc(u.new_version || (u.size_bytes ? fmtBytes(u.size_bytes) : '–'))}</td>
+      <td class="nowrap">${sevBadge(u.severity, u.security)}</td><td class="faint small hide-sm">${esc(u.repo || '')}</td></tr>`).join('');
   };
 
   const load = async () => {
     let e;
     try { e = await get(`/api/endpoints/${id}`); } catch (err) {
-      el.innerHTML = `<div class="empty"><strong>${esc(err.message)}</strong><a href="#/endpoints">Back to endpoints</a></div>`;
+      el.innerHTML = `<div class="body empty"><strong>${esc(err.message)}</strong><a href="#/endpoints">Back to endpoints</a></div>`;
       throw err;
     }
     if (!mounted) { mount(); loadCharts(); }
@@ -677,32 +777,33 @@ function viewEndpoint(el, id) {
     st.ep = e;
     const i = e.info, m = e.metrics || {};
     $('#ep-name').textContent = e.hostname;
-    $('#ep-status').innerHTML = `${onlinePill(e)} ${e.reboot_required ? '<span class="badge warning"><span class="ico">⟳</span>Reboot pending</span>' : ''} ${e.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join('')}`;
+    $('#ep-status').innerHTML = `${onlinePill(e)} ${e.reboot_required ? `<span class="badge warning">${icon('restart')}Reboot pending</span>` : ''} ${e.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join('')}`;
     $('#ep-info').innerHTML = [
       ['OS', osLabel(i)], ['Kernel', i.kernel_version], ['Architecture', i.arch], ['Package manager', i.pkg_manager],
       ['CPU', `${i.cpu_model || '–'}${i.cpu_cores ? ` (${i.cpu_cores} threads)` : ''}`], ['Memory', fmtBytes(i.mem_total)],
-      ['IP addresses', (i.ips || []).join(', ') || '–'], ['Uptime', fmtDuration(m.uptime)], ['Agent', `${i.agent_version || '–'}${e.agent_update_available ? ' · update available' : ''}`],
+      ['IP addresses', (i.ips || []).join(', ') || '–'], ['Uptime', fmtDuration(m.uptime)], ['Agent', `${i.agent_version || '–'}${e.agent_update_available ? ' (update available)' : ''}`],
       ['Enrolled', fmtTime(e.first_seen)], ['Last seen', `${ago(e.last_seen)}`], ['Endpoint ID', e.id],
     ].map(([k, v]) => `<dt>${k}</dt><dd>${esc(v || '–')}</dd>`).join('');
     $('[data-act=update_agent]', el).hidden = !e.agent_update_available;
     $('#proc-toggle').disabled = !e.online && !live.on;
     $('#ep-sampled').textContent = m.ts ? `sampled ${ago(m.ts)}` : '';
-    const stat = (l, v) => `<div class="stat"><div class="label">${l}</div><div class="value">${v}</div></div>`;
-    $('#ep-live').innerHTML = stat('CPU', fmtPct(m.cpu_percent)) + stat('Memory', fmtPct(m.mem_percent)) + stat('Swap', fmtPct(m.swap_percent))
-      + (i.os !== 'windows' ? stat('Load (1m)', (m.load1 ?? 0).toFixed(2)) : '') + stat('Processes', m.procs ?? '–')
-      + stat('Net in', fmtRate(m.net_rx_bps)) + stat('Net out', fmtRate(m.net_tx_bps));
-    $('#ep-disks').innerHTML = (m.disks || []).length ? `<div class="table-wrap" style="border:0"><table><thead><tr><th>Mount</th><th>Type</th><th>Used</th><th>Size</th><th style="width:30%">Usage</th></tr></thead><tbody>
-      ${m.disks.map((d) => `<tr><td class="mono">${esc(d.mount)}</td><td class="faint">${esc(d.fstype)}</td><td class="num">${fmtBytes(d.used)}</td><td class="num">${fmtBytes(d.total)}</td><td>${meter(d.percent)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="faint">No data</div>';
+    const tiles = [['CPU', fmtPct(m.cpu_percent)], ['Memory', fmtPct(m.mem_percent)], ['Swap', fmtPct(m.swap_percent)],
+      ...(i.os !== 'windows' ? [['Load (1m)', (m.load1 ?? 0).toFixed(2)]] : []), ['Processes', m.procs ?? '–'],
+      ['Net in', fmtRate(m.net_rx_bps)], ['Net out', fmtRate(m.net_tx_bps)]];
+    const pct = { CPU: m.cpu_percent, Memory: m.mem_percent, Swap: m.swap_percent };
+    $('#ep-live').innerHTML = `<div class="strip n${tiles.length}">${tiles.map(([label, value]) => kpiHTML({ label, value, cls: 'compact', tone: { crit: 'critical', warn: 'warning' }[level(pct[label])] || '' })).join('')}</div>`;
+    $('#ep-disks').innerHTML = (m.disks || []).length ? `<div class="table-wrap"><table><thead><tr><th>Mount</th><th class="hide-sm">Type</th><th class="right hide-sm">Used</th><th class="right">Size</th><th style="width:40%">Usage</th></tr></thead><tbody>
+      ${m.disks.map((d) => `<tr><td class="mono">${esc(d.mount)}</td><td class="faint hide-sm">${esc(d.fstype)}</td><td class="num right nowrap hide-sm">${fmtBytes(d.used)}</td><td class="num right nowrap">${fmtBytes(d.total)}</td><td>${meter(d.percent)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="faint">No data</div>';
     renderUpdates();
     loadJobs();
   };
   const loadJobs = async () => {
     const jobs = await get(`/api/endpoints/${id}/jobs`);
     $('#ep-jobs').innerHTML = jobs.length ? jobs.slice(0, 15).map((j) => `<tr>
-      <td><a href="#/actions/${j.action_id}">${esc(j.action_name)}</a> <span class="faint">#${j.action_id}</span></td><td>${statusPill(j.status)}</td>
+      <td><a class="name" href="#/actions/${j.action_id}">${esc(j.action_name)}</a> <span class="faint">#${j.action_id}</span></td><td>${statusPill(j.status)}</td>
       <td class="faint nowrap">${j.started_at ? ago(j.started_at) : '–'}</td>
-      <td class="faint num">${j.finished_at && j.started_at ? fmtDuration(Math.max(60, j.finished_at - j.started_at)).replace(/^1m$/, '< 1m') : (j.status === 'running' ? 'running…' : '–')}</td>
-      <td class="right"><button class="btn btn-sm" data-job="${j.id}" type="button">Output</button></td></tr>`).join('')
+      <td class="faint num hide-sm">${j.finished_at && j.started_at ? fmtDuration(Math.max(60, j.finished_at - j.started_at)).replace(/^1m$/, '< 1m') : (j.status === 'running' ? 'running…' : '–')}</td>
+      <td class="right"><button class="btn btn-sm btn-row" data-job="${j.id}" type="button">Output</button></td></tr>`).join('')
       : '<tr><td colspan="5"><div class="empty">No jobs have run on this endpoint yet.</div></td></tr>';
   };
   const loadCharts = async () => {
@@ -754,7 +855,7 @@ function viewEndpoint(el, id) {
   };
   document.addEventListener('visibilitychange', onVisibility);
 
-  const PCOLS = [['pid', 'PID', 'num'], ['name', 'Name', ''], ['user', 'User', ''], ['cpu', 'CPU', ''], ['rss', 'Memory', ''], ['io_r', 'Disk read', 'num'], ['io_w', 'Disk write', 'num'], ['threads', 'Threads', 'num'], ['status', 'State', '']];
+  const PCOLS = [['pid', 'PID', 'right'], ['name', 'Name', ''], ['user', 'User', ''], ['cpu', 'CPU', ''], ['rss', 'Memory', ''], ['io_r', 'Disk read', 'right'], ['io_w', 'Disk write', 'right'], ['threads', 'Threads', 'right'], ['status', 'State', '']];
   // A small bar plus value; CPU is per core so a busy process can pass 100%.
   const ubar = (pct, text, hot) => `<div class="ubar${hot ? ' hot' : ''}"><i style="width:${Math.min(100, Math.max(0, pct)).toFixed(1)}%"></i></div><span class="num">${text}</span>`;
   const ioRate = (n) => (n ? fmtRate(n) : '<span class="faint">–</span>');
@@ -768,39 +869,38 @@ function viewEndpoint(el, id) {
     const snap = live.snap;
     const fresh = snap && live.on && Date.now() / 1000 - snap.time < 10;
     $('#proc-meta').innerHTML = live.on
-      ? (fresh ? '<span class="status running"><span class="ico"><span class="spin">◠</span></span>Live</span> · updates every 2s' : 'Waiting for the agent…')
-      : (live.pausedHidden ? 'Paused while the tab is hidden' : (snap ? `Stopped · last snapshot ${ago(snap.time)}` : ''));
+      ? (fresh ? '<span class="pill"><span class="dot good"></span>Live, updates every 2s</span>' : 'Waiting for the agent…')
+      : (live.pausedHidden ? 'Paused while the tab is hidden' : (snap ? `Stopped, last snapshot ${ago(snap.time)}` : ''));
     if (!snap) {
       body.innerHTML = live.on
         ? '<div class="empty">Starting… the agent sends its first snapshot within a few seconds.</div>'
         : '<div class="empty"><strong>Live process list</strong>See what is using CPU and memory right now, like <code>top</code>. The agent only streams while this view is on.</div>';
       return;
     }
-    const stat = (l, v) => `<div class="stat"><div class="label">${l}</div><div class="value">${v}</div></div>`;
     const q = live.q;
     const rows = snap.procs.filter((p) => !q || `${p.pid} ${p.name} ${p.user} ${p.cmd}`.toLowerCase().includes(q));
     const k = live.sort;
     rows.sort((a, b) => { const x = a[k] ?? '', y = b[k] ?? ''; return (typeof x === 'string' ? x.localeCompare(y) : x - y) * live.dir; });
     const shown = snap.total > snap.procs.length ? ` (busiest ${snap.procs.length} shown)` : '';
-    body.innerHTML = `<div class="stat-row" style="margin-bottom:12px">${stat('CPU', fmtPct(snap.cpu_percent))}${stat('Memory', `${fmtPct(snap.mem_percent)} <span class="faint" style="font-size:12px">${fmtBytes(snap.mem_used)} / ${fmtBytes(snap.mem_total)}</span>`)}${st.ep && st.ep.info.os !== 'windows' ? stat('Load (1m)', (snap.load1 ?? 0).toFixed(2)) : ''}${stat('Disk I/O', `<span style="font-size:15px">↓ ${fmtRate(snap.io_r || 0)} · ↑ ${fmtRate(snap.io_w || 0)}</span>`)}${stat('Processes', `${snap.total}${shown ? `<span class="faint" style="font-size:12px">${shown}</span>` : ''}`)}</div>
-      <div class="table-wrap proc-wrap"><table class="proc-table"><thead><tr>${PCOLS.map(([c, l, cls]) => `<th class="sortable ${cls}" data-psort="${c}">${l}${live.sort === c ? (live.dir < 0 ? ' ↓' : ' ↑') : ''}</th>`).join('')}</tr></thead><tbody>
+    body.innerHTML = `<div class="stat-row proc-stats">${statHTML('CPU', fmtPct(snap.cpu_percent))}${statHTML('Memory', `${fmtPct(snap.mem_percent)} <small>${fmtBytes(snap.mem_used)} of ${fmtBytes(snap.mem_total)}</small>`)}${st.ep && st.ep.info.os !== 'windows' ? statHTML('Load (1m)', (snap.load1 ?? 0).toFixed(2)) : ''}${statHTML('Disk read / write', `${fmtRate(snap.io_r || 0)} <small>/</small> ${fmtRate(snap.io_w || 0)}`)}${statHTML('Processes', `${snap.total}${shown ? `<small>${shown}</small>` : ''}`)}</div>
+      <div class="table-wrap proc-wrap"><table class="proc-table"><thead><tr>${PCOLS.map(([c, l, cls]) => `<th class="sortable ${cls}" data-psort="${c}"${live.sort === c ? ` aria-sort="${live.dir < 0 ? 'descending' : 'ascending'}"` : ''}>${l}${live.sort === c ? sortMark(live.dir) : ''}</th>`).join('')}</tr></thead><tbody>
       ${rows.length ? rows.map((p) => `<tr title="${esc(p.cmd || p.name)}">
-        <td class="num mono">${p.pid}</td>
+        <td class="num mono right">${p.pid}</td>
         <td class="proc-name"><strong>${esc(p.name || '?')}</strong>${p.cmd && p.cmd !== p.name ? `<span class="faint mono proc-cmd">${esc(p.cmd)}</span>` : ''}</td>
         <td class="faint">${esc(p.user || '')}</td>
         <td class="ucell">${ubar(p.cpu, `${p.cpu.toFixed(1)}%`, p.cpu >= 80)}</td>
         <td class="ucell">${ubar(p.mem, `${fmtBytes(p.rss)} <span class="faint">${p.mem.toFixed(1)}%</span>`, p.mem >= 25)}</td>
-        <td class="num">${ioRate(p.io_r)}</td>
-        <td class="num">${ioRate(p.io_w)}</td>
-        <td class="num faint">${p.threads || ''}</td>
+        <td class="num right">${ioRate(p.io_r)}</td>
+        <td class="num right">${ioRate(p.io_w)}</td>
+        <td class="num right faint">${p.threads || ''}</td>
         <td class="faint">${esc(p.status || '')}</td></tr>`).join('') : `<tr><td colspan="${PCOLS.length}"><div class="empty">No processes match.</div></td></tr>`}
       </tbody></table></div>
-      <p class="faint" style="font-size:12px;margin:8px 0 0">CPU is per core, like <code>top</code>: a process using two full cores shows 200%. Shows the top CPU users plus the biggest memory and disk users.</p>`;
+      <p class="faint small" style="margin:10px 0 0">CPU is per core, like <code>top</code>: a process using two full cores shows 200%. Shows the top CPU users plus the biggest memory and disk users.</p>`;
   }
 
   const s1 = poller(load, 5000);
   const s2 = poller(loadCharts, 30000);
-  return () => { s1(); s2(); liveStop(); document.removeEventListener('visibilitychange', onVisibility); };
+  return () => { s1(); s2(); liveStop(); closeMenu(); document.removeEventListener('visibilitychange', onVisibility); };
 }
 
 // ---------------------------------------------------------------- interact
@@ -808,7 +908,7 @@ function viewInteract(el, actionId) {
   const targets = handoff.questionTargets;
   handoff.questionTargets = null;
   let sensors = [];
-  el.innerHTML = `<div class="page-head"><h1>Interact</h1><span class="sub">Ask every endpoint a question and get answers in seconds</span></div>
+  el.innerHTML = `<div class="band"><div class="page-head"><h1>Ask the fleet</h1></div>
     <form class="question" id="q-form">
       <span class="kw">Get</span>
       <select id="q-sensor" aria-label="Sensor"></select>
@@ -819,11 +919,12 @@ function viewInteract(el, actionId) {
         <option value="all">all endpoints</option><option value="os:linux">Linux endpoints</option><option value="os:windows">Windows endpoints</option>
         <option value="pm:apt">apt endpoints</option><option value="pm:dnf">dnf endpoints</option><option value="pm:apk">Alpine (apk) endpoints</option>
       </select>
-      <button class="btn btn-primary" type="submit" style="height:36px">Ask</button>
-      <span class="faint" id="q-desc" style="flex-basis:100%;font-size:12.5px"></span>
-    </form>
+      <button class="btn btn-primary" type="submit">Ask</button>
+      <span class="faint" id="q-desc"></span>
+    </form></div>
+    <div class="body">
     <div id="q-results"></div>
-    <div class="card" style="margin-top:16px"><h2>Recent questions</h2><div class="table-wrap"><table><thead><tr><th>Question</th><th>Target</th><th>Asked</th><th>Responses</th></tr></thead><tbody id="q-recent"></tbody></table></div></div>`;
+    <section><h2>Recent questions</h2><div class="table-wrap"><table><thead><tr><th>Question</th><th>Target</th><th>Asked</th><th>Responses</th></tr></thead><tbody id="q-recent"></tbody></table></div></section></div>`;
 
   const sensorSel = $('#q-sensor'), argIn = $('#q-arg');
   const syncArg = () => {
@@ -873,17 +974,17 @@ function viewInteract(el, actionId) {
       last = r;
       const pct = r.total ? Math.round((r.answered / r.total) * 100) : 0;
       const maxC = Math.max(1, ...r.rows.map((x) => x.count));
-      box.innerHTML = `<div class="card">
+      box.innerHTML = `<div class="panel">
         <div class="card-head"><h2>${esc(r.action.name)}</h2><span class="faint">${esc(r.action.target)}</span><span class="spacer"></span>
-          <span class="muted num">${r.answered} of ${r.total} answered${r.pending ? ` <span class="spin">◠</span>` : ''}</span></div>
-        <div class="progress" style="margin-bottom:14px"><i class="p-succeeded" style="width:${pct}%"></i></div>
+          <span class="muted num">${r.answered} of ${r.total} answered${r.pending ? ` ${icon('busy', 'spin')}` : ''}</span></div>
+        ${r.pending ? `<div class="progress" style="margin-bottom:14px"><i class="p-running" style="width:${pct}%"></i></div>` : ''}
         ${r.rows.length ? `<div class="table-wrap"><table><thead><tr><th>Answer</th><th class="right" style="width:90px">Count</th><th style="width:35%"></th></tr></thead><tbody>
-          ${r.rows.map((row) => `<tr class="clickable" data-val="${esc(row.value)}"><td class="mono">${expanded.has(row.value) ? '▾' : '▸'} ${esc(row.value)}</td>
+          ${r.rows.map((row) => `<tr class="clickable" data-val="${esc(row.value)}"><td class="mono">${icon('caret', `caret${expanded.has(row.value) ? ' open' : ''}`)}${esc(row.value)}</td>
             <td class="right num">${row.count}</td><td><div class="answer-bar" style="width:${(row.count / maxC) * 100}%"></div></td></tr>
             ${expanded.has(row.value) ? `<tr class="expand-row"><td colspan="3"><div class="chips">${row.endpoints.map((ep) => `<a class="chip" href="#/endpoints/${esc(ep.id)}">${esc(ep.hostname)}</a>`).join('')}</div></td></tr>` : ''}`).join('')}
           </tbody></table></div>` : `<div class="empty">${r.pending ? 'Waiting for answers…' : 'No answers.'}</div>`}
-        ${r.errors.length ? `<h3 style="margin-top:16px">Errors (${r.errors.length})</h3><div class="table-wrap"><table><tbody>${r.errors.map((x) => `<tr><td><a href="#/endpoints/${esc(x.id)}">${esc(x.hostname)}</a></td><td class="mono" style="font-size:12px">${esc(x.error)}</td></tr>`).join('')}</tbody></table></div>` : ''}
-        ${r.pending ? `<div class="faint" style="font-size:12.5px;margin-top:10px">Offline endpoints answer when they reconnect (until ${esc(fmtTime(r.action.expires_at))}).</div>` : ''}
+        ${r.errors.length ? `<h3 style="margin-top:${r.rows.length ? 32 : 16}px">Errors (${r.errors.length})</h3><div class="table-wrap"><table><tbody>${r.errors.map((x) => `<tr><td><a href="#/endpoints/${esc(x.id)}">${esc(x.hostname)}</a></td><td class="mono">${esc(x.error)}</td></tr>`).join('')}</tbody></table></div>` : ''}
+        ${r.pending ? `<div class="faint small" style="margin-top:${r.rows.length || r.errors.length ? 28 : 0}px">Offline endpoints answer when they reconnect (until ${esc(fmtTime(r.action.expires_at))}).</div>` : ''}
       </div>`;
     };
     stopRes = poller(async () => {
@@ -898,7 +999,7 @@ function viewInteract(el, actionId) {
   const stopRecent = poller(async () => {
     const list = await get('/api/actions?kind=sensor&limit=15');
     $('#q-recent').innerHTML = list.length ? list.map((a) => `<tr class="clickable" data-href="#/interact/${a.id}">
-      <td><a href="#/interact/${a.id}">${esc(a.name)}</a></td><td class="faint">${esc(a.target)}</td><td class="faint nowrap">${ago(a.created_at)}</td>
+      <td><a class="name" href="#/interact/${a.id}">${esc(a.name)}</a></td><td class="faint">${esc(a.target)}</td><td class="faint nowrap">${ago(a.created_at)}</td>
       <td class="num">${(a.counts.succeeded || 0) + (a.counts.failed || 0)} / ${a.total}</td></tr>`).join('')
       : '<tr><td colspan="4"><div class="empty">No questions asked yet.</div></td></tr>';
   }, 10000);
@@ -908,10 +1009,11 @@ function viewInteract(el, actionId) {
 // ---------------------------------------------------------------- patches
 function viewPatches(el) {
   const st = { groups: [], selected: new Set(), q: '', sec: false, pm: '', expanded: new Set() };
-  el.innerHTML = `<div class="page-head"><h1>Patching</h1><span class="sub">Missing updates across the fleet, from each endpoint's most recent scan</span><span class="spacer"></span>
+  el.innerHTML = `<div class="band"><div class="page-head"><h1>Patching</h1><span class="spacer"></span>
       <button class="btn" data-act="scan-all" type="button">Scan all endpoints</button>
       <button class="btn btn-primary" data-act="deploy-all" type="button">Deploy to fleet…</button></div>
-    <div class="kpis" id="p-kpis"></div>
+    <div id="p-kpis"></div></div>
+    <div class="body">
     <div class="toolbar">
       <input class="search" type="search" placeholder="Search packages, KBs…" id="p-q">
       <select id="p-pm"><option value="">All package managers</option><option>apt</option><option>dnf</option><option>apk</option><option>windows</option></select>
@@ -919,10 +1021,10 @@ function viewPatches(el) {
     </div>
     <div class="selbar" id="p-selbar" hidden><strong id="p-seln"></strong>
       <button class="btn btn-sm btn-primary" data-act="deploy-sel" type="button">Deploy selected…</button>
-      <button class="btn btn-sm btn-ghost" data-act="clear" type="button">Clear</button></div>
-    <div class="table-wrap"><table><thead><tr><th class="check"><input type="checkbox" id="p-all" aria-label="Select all"></th><th>Update</th><th>Platform</th><th>Severity</th><th>Available version</th><th class="right">Endpoints</th><th></th></tr></thead><tbody id="p-body"></tbody></table></div>
-    <div class="card" style="margin-top:16px"><div class="card-head"><h2>Recent deployments</h2><span class="spacer"></span><a href="#/actions">All actions</a></div>
-      <div class="table-wrap"><table><thead><tr><th>Deployment</th><th>Target</th><th>Started</th><th style="width:28%">Progress</th></tr></thead><tbody id="p-deps"></tbody></table></div></div>`;
+      <button class="btn btn-sm btn-ghost" data-act="clear" type="button" aria-label="Clear selection" title="Clear selection">${icon('close')}</button></div>
+    <div class="table-wrap"><table><thead><tr><th class="check"><input type="checkbox" id="p-all" aria-label="Select all"></th><th>Update</th><th class="hide-sm">Platform</th><th>Severity</th><th class="hide-sm">Available version</th><th class="right">Endpoints</th><th class="hide-sm"></th></tr></thead><tbody id="p-body"></tbody></table></div>
+    <section><div class="card-head"><h2>Recent deployments</h2><span class="spacer"></span><a href="#/actions">All actions</a></div>
+      <div class="table-wrap"><table><thead><tr><th>Deployment</th><th class="hide-sm">Target</th><th>Started</th><th style="width:34%">Progress</th></tr></thead><tbody id="p-deps"></tbody></table></div></section></div>`;
 
   const visible = () => st.groups.filter((g) => (!st.sec || g.security) && (!st.pm || g.pkg_manager === st.pm)
     && (!st.q || `${g.name} ${g.title || ''} ${g.kb || ''}`.toLowerCase().includes(st.q)));
@@ -933,28 +1035,29 @@ function viewPatches(el) {
     const sec = st.groups.filter((g) => g.security);
     const eps = new Set(st.groups.flatMap((g) => g.endpoints.map((e) => e.id)));
     const crit = st.groups.filter((g) => g.severity === 'critical').length;
-    $('#p-kpis').innerHTML = `
-      <div class="kpi"><div class="label">Distinct missing updates</div><div class="value">${st.groups.length}</div></div>
-      <div class="kpi"><div class="label">Security updates</div><div class="value">${sec.length}</div><div class="foot">${crit} rated critical</div></div>
-      <div class="kpi"><div class="label">Endpoints affected</div><div class="value">${eps.size}</div></div>
-      <div class="kpi"><div class="label">Total installs pending</div><div class="value">${st.groups.reduce((n, g) => n + g.endpoints.length, 0)}</div></div>`;
+    $('#p-kpis').innerHTML = `<div class="strip n4">${[
+      { label: 'Missing updates', value: st.groups.length, foot: 'distinct packages and KBs' },
+      { label: 'Security updates', value: sec.length, foot: `${crit} rated critical`, tone: sec.length ? 'critical' : '' },
+      { label: 'Endpoints affected', value: eps.size, foot: 'from their latest scan' },
+      { label: 'Installs pending', value: st.groups.reduce((n, g) => n + g.endpoints.length, 0), foot: 'across all endpoints' },
+    ].map(kpiHTML).join('')}</div>`;
     const rows = visible();
     $('#p-selbar').hidden = !st.selected.size;
     $('#p-seln').textContent = `${st.selected.size} update${st.selected.size === 1 ? '' : 's'} selected`;
     $('#p-all').checked = rows.length > 0 && rows.every((g) => st.selected.has(g.key));
-    if (!st.groups.length) { $('#p-body').innerHTML = '<tr><td colspan="7"><div class="empty"><strong style="color:var(--good-ink)">✓ Fleet is up to date</strong>No missing updates reported by any endpoint.</div></td></tr>'; return; }
+    if (!st.groups.length) { $('#p-body').innerHTML = '<tr><td colspan="7"><div class="empty"><strong class="good-text">Fleet is up to date</strong>No missing updates reported by any endpoint.</div></td></tr>'; return; }
     if (!rows.length) { $('#p-body').innerHTML = '<tr><td colspan="7"><div class="empty">No updates match these filters.</div></td></tr>'; return; }
     $('#p-body').innerHTML = rows.slice(0, 500).map((g) => {
       const vers = [...new Set(g.endpoints.map((e) => e.new_version).filter(Boolean))];
       const open = st.expanded.has(g.key);
-      return `<tr>
+      return `<tr class="${st.selected.has(g.key) ? 'sel' : ''}">
         <td class="check"><input type="checkbox" data-sel="${esc(g.key)}" ${st.selected.has(g.key) ? 'checked' : ''} aria-label="Select ${esc(g.name)}"></td>
-        <td><strong>${esc(g.name)}</strong>${g.title && g.title !== g.name ? `<div class="faint" style="font-size:12px">${esc(g.title)}</div>` : ''}</td>
-        <td><span class="tag">${esc(g.pkg_manager)}</span></td>
+        <td><strong>${esc(g.name)}</strong>${g.title && g.title !== g.name ? `<div class="faint small">${esc(g.title)}</div>` : ''}</td>
+        <td class="muted hide-sm">${esc(g.pkg_manager)}</td>
         <td class="nowrap">${sevBadge(g.severity, g.security)}</td>
-        <td class="mono" style="font-size:12px">${esc(vers.slice(0, 2).join(', ') || '–')}${vers.length > 2 ? ` +${vers.length - 2}` : ''}</td>
-        <td class="right"><button class="btn btn-sm btn-ghost" data-exp="${esc(g.key)}" type="button">${open ? '▾' : '▸'} ${g.endpoints.length}</button></td>
-        <td class="right"><button class="btn btn-sm" data-deploy="${esc(g.key)}" type="button">Deploy</button></td></tr>
+        <td class="mono hide-sm">${esc(vers.slice(0, 2).join(', ') || '–')}${vers.length > 2 ? ` +${vers.length - 2}` : ''}</td>
+        <td class="right"><button class="btn btn-sm btn-ghost num" data-exp="${esc(g.key)}" type="button" aria-expanded="${open}" aria-label="${g.endpoints.length} endpoints" style="margin:-4px -10px -4px 0">${icon('caret', `caret${open ? ' open' : ''}`)}${g.endpoints.length}</button></td>
+        <td class="right hide-sm"><button class="btn btn-sm btn-row" data-deploy="${esc(g.key)}" type="button">Deploy</button></td></tr>
         ${open ? `<tr class="expand-row"><td></td><td colspan="6"><div class="chips">${g.endpoints.map((e) => `<a class="chip" href="#/endpoints/${esc(e.id)}" title="${esc(e.current_version || '')} → ${esc(e.new_version || '')}">${esc(e.hostname)}</a>`).join('')}</div></td></tr>` : ''}`;
     }).join('') + (rows.length > 500 ? `<tr><td colspan="7" class="faint">Showing 500 of ${rows.length}; refine the filter to see more.</td></tr>` : '');
   };
@@ -987,9 +1090,9 @@ function viewPatches(el) {
   const s1 = poller(async () => { st.groups = await get('/api/patches'); render(); }, 15000);
   const s2 = poller(async () => {
     const deps = await get('/api/actions?kind=patch&limit=8');
-    $('#p-deps').innerHTML = deps.length ? deps.map((a) => `<tr class="clickable" data-href="#/actions/${a.id}"><td><a href="#/actions/${a.id}">${esc(a.name)}</a></td>
-      <td class="faint">${esc(a.target)}</td><td class="faint nowrap">${a.not_before > Date.now() / 1000 ? `scheduled ${esc(fmtTime(a.not_before))}` : ago(a.created_at)}</td>
-      <td>${progressBar(a.counts, a.total)}<div class="faint" style="font-size:12px;margin-top:3px">${esc(progressText(a))}</div></td></tr>`).join('')
+    $('#p-deps').innerHTML = deps.length ? deps.map((a) => `<tr class="clickable" data-href="#/actions/${a.id}"><td><a class="name" href="#/actions/${a.id}">${esc(a.name)}</a></td>
+      <td class="muted hide-sm">${esc(a.target)}</td><td class="faint nowrap">${a.not_before > Date.now() / 1000 ? `scheduled ${esc(fmtTime(a.not_before))}` : ago(a.created_at)}</td>
+      <td>${progressBar(a.counts, a.total)}<div class="faint small">${esc(progressText(a))}</div></td></tr>`).join('')
       : '<tr><td colspan="4"><div class="empty">No deployments yet.</div></td></tr>';
   }, 5000);
   return () => { s1(); s2(); };
@@ -997,33 +1100,32 @@ function viewPatches(el) {
 
 // ---------------------------------------------------------------- actions
 function viewActions(el) {
-  el.innerHTML = `<div class="page-head"><h1>Actions</h1><span class="sub">Patch deployments, scans and reboots</span></div>
-    <div class="table-wrap"><table><thead><tr><th>#</th><th>Action</th><th>Type</th><th>Target</th><th>Created</th><th style="width:26%">Progress</th></tr></thead><tbody id="a-body"></tbody></table></div>`;
+  el.innerHTML = `<div class="band"><div class="page-head"><h1>Actions</h1><span class="sub">Patch deployments, scans and reboots</span></div></div><div class="body">
+    <div class="table-wrap"><table><thead><tr><th class="hide-sm">#</th><th>Action</th><th class="hide-sm">Type</th><th class="hide-sm">Target</th><th>Created</th><th style="width:30%">Progress</th></tr></thead><tbody id="a-body"></tbody></table></div></div>`;
   return poller(async () => {
     const list = await get('/api/actions?limit=200');
     $('#a-body').innerHTML = list.length ? list.map((a) => `<tr class="clickable" data-href="#/actions/${a.id}">
-      <td class="faint num">${a.id}</td><td><a href="#/actions/${a.id}"><strong>${esc(a.name)}</strong></a></td>
-      <td><span class="tag">${esc(KIND_LABEL[a.kind] || a.kind)}</span></td><td class="faint">${esc(a.target)}</td>
-      <td class="faint nowrap">${ago(a.created_at)}<div style="font-size:12px">${esc(a.created_by)}</div></td>
-      <td>${progressBar(a.counts, a.total)}<div class="faint" style="font-size:12px;margin-top:3px">${esc(progressText(a))}</div></td></tr>`).join('')
+      <td class="faint num hide-sm">${a.id}</td><td><a class="name" href="#/actions/${a.id}">${esc(a.name)}</a></td>
+      <td class="muted hide-sm">${esc(KIND_LABEL[a.kind] || a.kind)}</td><td class="muted hide-sm">${esc(a.target)}</td>
+      <td class="faint nowrap">${ago(a.created_at)}<div class="small">by ${esc(a.created_by)}</div></td>
+      <td>${progressBar(a.counts, a.total)}<div class="faint small">${esc(progressText(a))}</div></td></tr>`).join('')
       : '<tr><td colspan="6"><div class="empty"><strong>No actions yet</strong>Deploy patches from the Patching page or an endpoint.</div></td></tr>';
   }, 5000);
 }
 
 function viewAction(el, id) {
-  el.innerHTML = '<div class="muted">Loading…</div>';
+  el.innerHTML = '<div class="band"><h1>&nbsp;</h1></div>';
   let mounted = false, filter = '';
   return poller(async () => {
     const { action: a, jobs } = await get(`/api/actions/${id}`);
     if (!mounted) {
-      el.innerHTML = `<div class="crumb"><a href="#/actions">Actions</a> / #${a.id}</div>
+      el.innerHTML = `<div class="band"><div class="crumb"><a href="#/actions">Actions</a> / #${a.id}</div>
         <div class="page-head"><h1>${esc(a.name)}</h1><span class="tag">${esc(KIND_LABEL[a.kind] || a.kind)}</span><span class="spacer"></span>
           <button class="btn btn-danger" id="a-cancel" type="button">Cancel remaining jobs</button></div>
-        <div class="grid g3" style="margin-bottom:16px">
-          <div class="card"><h2>Details</h2><dl class="kv" id="a-kv"></dl></div>
-          <div class="card" style="grid-column:span 2"><h2>Progress</h2><div id="a-prog"></div></div></div>
-        <div class="toolbar"><div class="seg" id="a-filter">${['', 'failed', 'running', 'queued', ...(a.params?.rollout ? ['pending'] : []), 'succeeded'].map((s) => `<button type="button" data-f="${s}" class="${s === filter ? 'on' : ''}">${s ? esc(STATUS_LABEL[s] || titleCase(s)) : 'All'}</button>`).join('')}</div></div>
-        <div class="table-wrap"><table><thead><tr><th>Endpoint</th><th>Status</th><th>Started</th><th>Finished</th><th></th></tr></thead><tbody id="a-jobs"></tbody></table></div>`;
+        <div id="a-prog"></div></div>
+        <div class="body"><dl class="kv facts-kv" id="a-kv"></dl>
+        <div class="toolbar"><div class="seg" id="a-filter">${['', 'failed', 'running', 'queued', ...(a.params?.rollout ? ['pending'] : []), 'succeeded'].map((s) => `<button type="button" data-f="${s}" class="${s === filter ? 'on' : ''}">${s ? esc(STATUS_LABEL[s] || titleCase(s)) : 'All'}<b></b></button>`).join('')}</div></div>
+        <div class="table-wrap"><table><thead><tr><th>Endpoint</th><th>Status</th><th class="hide-sm">Started</th><th class="hide-sm">Finished</th><th></th></tr></thead><tbody id="a-jobs"></tbody></table></div></div>`;
       mounted = true;
       $('#a-cancel').addEventListener('click', async () => {
         if (!(await confirmModal('Cancel action', 'Cancel all jobs that have not started yet? Running jobs will finish.', 'Cancel jobs', true))) return;
@@ -1049,7 +1151,7 @@ function viewAction(el, id) {
     }
     const ro = p.rollout;
     if (ro) details.push(['Rollout', `Waves of ${ro.batch_size}, halt after ${ro.max_failures} failure${ro.max_failures === 1 ? '' : 's'}`]);
-    $('#a-kv').innerHTML = details.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('');
+    $('#a-kv').innerHTML = details.map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join('');
     const c = a.counts;
     let wave = '';
     if (ro) {
@@ -1057,11 +1159,12 @@ function viewAction(el, id) {
       const released = a.total - (c.pending || 0) - (a.note ? (c.cancelled || 0) : 0);
       const active = (c.queued || 0) + (c.running || 0);
       wave = a.note ? '' : (c.pending || active)
-        ? `<div class="muted" style="margin-top:10px">Wave ${Math.max(1, Math.ceil(released / ro.batch_size))} of ${waves}${c.pending ? ` · ${c.pending} endpoint${c.pending === 1 ? '' : 's'} waiting for a later wave` : ''}. The next wave starts when this one is back on the new build.</div>`
+        ? `<div class="muted" style="margin-top:10px">Wave ${Math.max(1, Math.ceil(released / ro.batch_size))} of ${waves}${c.pending ? `, ${c.pending} endpoint${c.pending === 1 ? '' : 's'} waiting for a later wave` : ''}. The next wave starts when this one is back on the new build.</div>`
         : '<div class="muted" style="margin-top:10px">Rollout complete.</div>';
     }
-    $('#a-prog').innerHTML = `${a.note ? `<div class="callout" style="margin-bottom:12px"><strong>${esc(a.note)}</strong> Check the failed jobs' output, then start a new update for the remaining endpoints.</div>` : ''}${progressBar(c, a.total)}${wave}
-      <div class="stat-row" style="margin-top:16px">${['succeeded', 'failed', 'running', 'queued', ...(ro ? ['pending'] : []), 'expired', 'cancelled'].map((s) => `<div class="stat"><div class="label">${statusPill(s)}</div><div class="value">${c[s] || 0}</div></div>`).join('')}</div>`;
+    $('#a-prog').innerHTML = `${a.note ? `<div class="callout" style="margin-bottom:14px"><span><strong>${esc(a.note)}</strong> Check the failed jobs' output, then start a new update for the remaining endpoints.</span></div>` : ''}${progressBar(c, a.total)}${wave}
+      <div class="stat-row" style="margin-top:16px">${['succeeded', 'failed', 'running', 'queued', ...(ro ? ['pending'] : []), 'expired', 'cancelled'].map((s) => `<div class="stat ${c[s] ? '' : 'zero'}"><div class="value">${c[s] || 0}</div><div class="label">${statusPill(s)}</div></div>`).join('')}</div>`;
+    $$('#a-filter button').forEach((b) => { $('b', b).textContent = b.dataset.f ? (c[b.dataset.f] || 0) : a.total; });
     $('#a-cancel').hidden = !c.queued && !c.pending;
     lastJobs = jobs;
     drawJobs(jobs);
@@ -1071,40 +1174,46 @@ function viewAction(el, id) {
   function drawJobs(jobs) {
     const rows = jobs.filter((j) => !filter || j.status === filter);
     $('#a-jobs').innerHTML = rows.length ? rows.map((j) => `<tr>
-      <td><a href="#/endpoints/${esc(j.endpoint_id)}">${esc(j.hostname)}</a>${j.params?.packages ? `<div class="faint" style="font-size:12px">${esc(j.params.packages.slice(0, 6).join(', '))}${j.params.packages.length > 6 ? '…' : ''}</div>` : ''}</td>
-      <td>${statusPill(j.status)}</td><td class="faint nowrap">${j.started_at ? fmtTime(j.started_at) : '–'}</td><td class="faint nowrap">${j.finished_at ? fmtTime(j.finished_at) : '–'}</td>
-      <td class="right"><button class="btn btn-sm" data-job="${j.id}" type="button">Output</button></td></tr>`).join('')
+      <td><a class="name" href="#/endpoints/${esc(j.endpoint_id)}">${esc(j.hostname)}</a>${j.params?.packages ? `<div class="faint small">${esc(j.params.packages.slice(0, 6).join(', '))}${j.params.packages.length > 6 ? '…' : ''}</div>` : ''}</td>
+      <td>${statusPill(j.status)}</td><td class="faint nowrap hide-sm">${j.started_at ? fmtTime(j.started_at) : '–'}</td><td class="faint nowrap hide-sm">${j.finished_at ? fmtTime(j.finished_at) : '–'}</td>
+      <td class="right"><button class="btn btn-sm btn-row" data-job="${j.id}" type="button">Output</button></td></tr>`).join('')
       : '<tr><td colspan="5"><div class="empty">No jobs in this state.</div></td></tr>';
   }
 }
 
 // ---------------------------------------------------------------- settings
 function viewSettings(el) {
-  el.innerHTML = `<div class="page-head"><h1>Settings</h1></div><div class="stack" id="s-body"><div class="muted">Loading…</div></div>`;
+  el.innerHTML = `<div class="band"><div class="page-head"><h1>Settings</h1></div></div><div class="body" id="s-body"><div class="muted">Loading…</div></div>`;
   const draw = (s) => {
+    const command = (label, cmd) => `<div><div class="field-label">${label}</div><div class="copy-field"><code>${esc(cmd)}</code>${copyButton(cmd)}</div></div>`;
     $('#s-body').innerHTML = `
-      <div class="card"><h2>Deploy the agent</h2>
-        <p class="muted" style="margin-top:0">Run one of these on the machine you want to manage. The agent installs as a service (systemd, OpenRC or Windows Service), enrolls, and appears under Endpoints within seconds.</p>
-        ${s.agents.length ? '' : `<div class="callout" style="margin-bottom:12px">No agent binaries found in <code>${esc(s.agents_dir)}</code>. Build them with <code>make agents</code> (or set <code>--agents-dir</code>) before running the installers.</div>`}
-        <div class="stack" style="gap:12px">
-          <label>Linux — apt, dnf or Alpine (run as root)<div class="copy-field"><code>${esc(s.install.linux)}</code>${copyButton(s.install.linux)}</div></label>
-          <label>Linux without curl, e.g. minimal Alpine (as root)<div class="copy-field"><code>${esc(s.install.linux_wget)}</code>${copyButton(s.install.linux_wget)}</div></label>
-          <label>Windows — elevated PowerShell<div class="copy-field"><code>${esc(s.install.windows)}</code>${copyButton(s.install.windows)}</div></label>
+      <section class="section">
+        <div><h2>Deploy the agent</h2><p class="muted">Run one of these on the machine you want to manage. The agent installs as a service, enrolls, and appears under Endpoints within seconds.</p></div>
+        <div class="stack">
+          ${s.agents.length ? '' : `<div class="callout"><span>No agent binaries found in <code>${esc(s.agents_dir)}</code>. Build them with <code>make agents</code> (or set <code>--agents-dir</code>) before running the installers.</span></div>`}
+          ${s.outdated_agents ? `<div class="callout"><span><strong>${s.outdated_agents} endpoint${s.outdated_agents === 1 ? '' : 's'}</strong> run${s.outdated_agents === 1 ? 's' : ''} a different agent build than this server distributes.</span><button class="btn btn-sm btn-primary" id="s-upd-agents" type="button">Update agents…</button></div>` : ''}
+          ${command('Linux with apt, dnf or apk, as root', s.install.linux)}
+          ${command('Linux without curl, such as minimal Alpine, as root', s.install.linux_wget)}
+          ${command('Windows, in an elevated PowerShell', s.install.windows)}
+          <dl class="kv small">
+            <dt>Server URL</dt><dd><code>${esc(s.server_url)}</code> <span class="faint">(override with <code>--public-url</code>)</span></dd>
+            <dt>Agent binaries</dt><dd>${s.agents.length ? s.agents.map((a) => `<a href="/download/${esc(a)}">${esc(a.replace(/^ranium-agent-/, ''))}</a>`).join(', ') : 'none'}</dd>
+          </dl>
         </div>
-        ${s.outdated_agents ? `<div class="callout" style="margin:12px 0;display:flex;align-items:center;gap:12px"><span><strong>${s.outdated_agents} endpoint${s.outdated_agents === 1 ? '' : 's'}</strong> run${s.outdated_agents === 1 ? 's' : ''} a different agent build than this server distributes.</span><span class="spacer" style="flex:1"></span><button class="btn btn-sm btn-primary" id="s-upd-agents" type="button">Update agents…</button></div>` : ''}
-        <p class="faint" style="font-size:12.5px;margin-bottom:0">Available binaries: ${s.agents.length ? s.agents.map((a) => `<a href="/download/${esc(a)}">${esc(a)}</a>`).join(', ') : 'none'} · Server URL: <code>${esc(s.server_url)}</code> (override with <code>--public-url</code>)</p>
-      </div>
-      <div class="card"><h2>Enrollment token</h2>
-        <p class="muted" style="margin-top:0">Agents present this token once to enroll, then receive their own credential. Rotating it stops new enrollments with the old token; enrolled agents are unaffected.</p>
-        <div class="copy-field" style="max-width:560px"><code>${esc(s.enroll_token)}</code>${copyButton(s.enroll_token)}<button class="btn btn-danger" id="s-rotate" type="button">Rotate</button></div>
-      </div>
-      <div class="card"><h2>Change admin password</h2>
-        <form id="s-pw" class="grid g3" style="max-width:720px;align-items:end">
+      </section>
+      <section class="section">
+        <div><h2>Enrollment token</h2><p class="muted">Agents present this once to enroll, then receive their own credential. Rotating it blocks new enrollments with the old token; enrolled agents are unaffected.</p></div>
+        <div><div class="copy-field"><code>${esc(s.enroll_token)}</code>${copyButton(s.enroll_token)}<button class="btn btn-danger" id="s-rotate" type="button">Rotate…</button></div></div>
+      </section>
+      <section class="section">
+        <div><h2>Admin password</h2><p class="muted">At least 8 characters.</p></div>
+        <form id="s-pw" class="stack pw-form">
           <label>Current password<input type="password" name="current" autocomplete="current-password" required></label>
           <label>New password<input type="password" name="new" autocomplete="new-password" minlength="8" required></label>
-          <button class="btn btn-primary" type="submit">Update password</button>
-        </form><div class="form-error" id="s-pw-err"></div>
-      </div>`;
+          <div class="form-error" id="s-pw-err"></div>
+          <button class="btn" type="submit">Update password</button>
+        </form>
+      </section>`;
     $('#s-upd-agents')?.addEventListener('click', () => agentUpdateModal({ target: 'All endpoints', filter: {}, count: s.outdated_agents }));
     $('#s-rotate').addEventListener('click', async () => {
       if (!(await confirmModal('Rotate enrollment token', 'Installers using the current token will stop working.', 'Rotate', true))) return;

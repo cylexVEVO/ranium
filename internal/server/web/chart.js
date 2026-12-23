@@ -35,13 +35,15 @@ export function lineChart(host, points, series, opt) {
   host._redraw = draw;
 }
 
-function render(host, points, series, opt) {
+function render(host, allPoints, series, opt) {
   const H = opt.height || 180;
   const W = Math.max(200, host.clientWidth || 400);
   const pad = { l: 44, r: 8, t: 8, b: 22 };
   const fmt = opt.format || ((v) => `${Math.round(v)}${opt.unit || ''}`);
   const now = Date.now() / 1000;
   const x0 = now - opt.range, x1 = now;
+  // The first bucket can start before the visible window.
+  const points = allPoints.filter((p) => p.ts >= x0);
   const bucket = Math.max(opt.range / 120, 30);
   const dataMax = Math.max(0, ...points.flatMap((p) => series.map((s) => p[s.key] || 0)));
   const yMax = opt.max ?? niceMax(dataMax * 1.1);
@@ -61,8 +63,8 @@ function render(host, points, series, opt) {
     svg += `<line class="gridline" x1="${pad.l}" x2="${W - pad.r}" y1="${y}" y2="${y}"/>`;
     svg += `<text class="axis-label" x="${pad.l - 6}" y="${y + 4}" text-anchor="end">${esc(fmt(yMax * f))}</text>`;
   }
-  // X labels.
-  const ticks = W < 420 ? 3 : 5;
+  // X labels, as many as fit.
+  const ticks = W < 340 ? 2 : W < 480 ? 3 : 5;
   for (let i = 0; i <= ticks; i++) {
     const t = x0 + ((x1 - x0) * i) / ticks;
     const anchor = i === 0 ? 'start' : i === ticks ? 'end' : 'middle';

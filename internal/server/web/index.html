@@ -9,10 +9,9 @@
 <script src="theme.js"></script>
 </head>
 <body>
-<div id="login" class="login" hidden>
+<div id="login" class="login band" hidden>
   <form class="login-card" id="login-form">
-    <div class="brand brand-lg"><img src="icon.svg" alt=""><span>Ranium</span></div>
-    <p class="muted">Endpoint monitoring &amp; patch management</p>
+    <div class="brand brand-lg"><svg class="logo" viewBox="4.8 5 51 52" aria-hidden="true"><path fill="currentColor" d="M21.8 6.5C22 6.56 22.06 7.09 22.04 8.06C22.02 9.04 21.92 10.46 21.77 12.23C21.61 13.99 21.4 16.1 21.16 18.4C20.91 20.69 20.63 23.17 20.33 25.64C20.02 28.11 19.7 30.58 19.3 32.83C18.9 35.08 18.42 37.1 17.7 38.7C16.99 40.29 16.02 41.45 14.83 42.08C13.64 42.7 12.24 42.79 10.96 42.4C9.68 42.01 8.56 41.17 7.92 39.99C7.27 38.81 7.11 37.31 7.4 35.59C7.68 33.86 8.4 31.9 9.31 29.81C10.22 27.72 11.32 25.48 12.43 23.26C13.55 21.03 14.69 18.81 15.75 16.76C16.82 14.72 17.81 12.85 18.66 11.29C19.51 9.73 20.21 8.49 20.73 7.67C21.26 6.85 21.6 6.44 21.8 6.5zM38.5 6.5C38.67 6.55 38.64 7.24 38.5 8.55C38.35 9.85 38.08 11.76 37.71 14.14C37.35 16.52 36.91 19.37 36.4 22.47C35.9 25.57 35.34 28.92 34.77 32.27C34.19 35.62 33.61 38.96 33.02 42.04C32.43 45.11 31.82 47.91 31.04 50.16C30.25 52.42 29.24 54.11 27.94 55.06C26.63 56.01 25.04 56.23 23.61 55.8C22.19 55.37 20.98 54.31 20.43 52.79C19.87 51.28 19.96 49.31 20.55 47C21.14 44.69 22.19 42.02 23.4 39.13C24.61 36.24 25.97 33.14 27.35 30.03C28.72 26.93 30.11 23.83 31.41 20.96C32.71 18.1 33.91 15.48 34.93 13.3C35.94 11.12 36.77 9.37 37.37 8.21C37.97 7.04 38.33 6.45 38.5 6.5zM55.2 6.5C55.4 6.56 55.46 7.09 55.44 8.06C55.42 9.04 55.32 10.46 55.17 12.23C55.01 13.99 54.8 16.1 54.56 18.4C54.31 20.69 54.03 23.17 53.73 25.64C53.42 28.11 53.1 30.58 52.7 32.83C52.3 35.08 51.82 37.1 51.1 38.7C50.39 40.29 49.42 41.45 48.23 42.08C47.04 42.7 45.64 42.79 44.36 42.4C43.08 42.01 41.96 41.17 41.32 39.99C40.67 38.81 40.51 37.31 40.8 35.59C41.08 33.86 41.8 31.9 42.71 29.81C43.62 27.72 44.72 25.48 45.83 23.26C46.95 21.03 48.09 18.81 49.15 16.76C50.22 14.72 51.21 12.85 52.06 11.29C52.91 9.73 53.61 8.49 54.13 7.67C54.66 6.85 55 6.44 55.2 6.5z"/></svg><span>Ranium</span></div>
     <label>Username<input name="username" value="admin" autocomplete="username" required></label>
     <label>Password<input name="password" type="password" autocomplete="current-password" required autofocus></label>
     <div class="form-error" id="login-error"></div>
@@ -21,19 +20,24 @@
 </div>
 
 <div id="shell" class="shell" hidden>
-  <nav class="sidebar">
-    <a class="brand" href="#/"><img src="icon.svg" alt=""><span>Ranium</span></a>
-    <a class="nav" data-nav="dashboard" href="#/"><svg viewBox="0 0 24 24"><path d="M3 13h8V3H3zm0 8h8v-6H3zm10 0h8V11h-8zm0-18v6h8V3z"/></svg>Dashboard</a>
-    <a class="nav" data-nav="endpoints" href="#/endpoints"><svg viewBox="0 0 24 24"><path d="M4 5h16v10H4zM2 17h20v2H2z"/></svg>Endpoints</a>
-    <a class="nav" data-nav="interact" href="#/interact"><svg viewBox="0 0 24 24"><path d="M11 2a9 9 0 1 0 5.6 16l4.7 4.7 1.4-1.4-4.7-4.7A9 9 0 0 0 11 2m0 2a7 7 0 1 1 0 14 7 7 0 0 1 0-14"/></svg>Interact</a>
-    <a class="nav" data-nav="patches" href="#/patches"><svg viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5zm-1 14-4-4 1.4-1.4 2.6 2.6 5.6-5.6L18 9z"/></svg>Patching</a>
-    <a class="nav" data-nav="actions" href="#/actions"><svg viewBox="0 0 24 24"><path d="M13 2 3 14h7l-1 8 10-12h-7z"/></svg>Actions</a>
-    <a class="nav" data-nav="settings" href="#/settings"><svg viewBox="0 0 24 24"><path d="M19.4 13a7.6 7.6 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.3 7.3 0 0 0-1.7-1L15 3h-4l-.4 2.7a7.3 7.3 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.6 7.6 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1a7.3 7.3 0 0 0 1.7 1L11 21h4l.4-2.7a7.3 7.3 0 0 0 1.7-1l2.5 1 2-3.5zM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7"/></svg>Settings</a>
-    <div class="sidebar-foot">
-      <button class="btn btn-ghost btn-sm" id="theme-toggle" type="button" title="Toggle theme">Theme</button>
-      <button class="btn btn-ghost btn-sm" id="logout" type="button">Sign out</button>
+  <header class="mast" id="mast">
+    <div class="mast-top">
+      <a class="brand" href="#/" aria-label="Ranium" title="Ranium"><svg class="logo" viewBox="4.8 5 51 52" aria-hidden="true"><path fill="currentColor" d="M21.8 6.5C22 6.56 22.06 7.09 22.04 8.06C22.02 9.04 21.92 10.46 21.77 12.23C21.61 13.99 21.4 16.1 21.16 18.4C20.91 20.69 20.63 23.17 20.33 25.64C20.02 28.11 19.7 30.58 19.3 32.83C18.9 35.08 18.42 37.1 17.7 38.7C16.99 40.29 16.02 41.45 14.83 42.08C13.64 42.7 12.24 42.79 10.96 42.4C9.68 42.01 8.56 41.17 7.92 39.99C7.27 38.81 7.11 37.31 7.4 35.59C7.68 33.86 8.4 31.9 9.31 29.81C10.22 27.72 11.32 25.48 12.43 23.26C13.55 21.03 14.69 18.81 15.75 16.76C16.82 14.72 17.81 12.85 18.66 11.29C19.51 9.73 20.21 8.49 20.73 7.67C21.26 6.85 21.6 6.44 21.8 6.5zM38.5 6.5C38.67 6.55 38.64 7.24 38.5 8.55C38.35 9.85 38.08 11.76 37.71 14.14C37.35 16.52 36.91 19.37 36.4 22.47C35.9 25.57 35.34 28.92 34.77 32.27C34.19 35.62 33.61 38.96 33.02 42.04C32.43 45.11 31.82 47.91 31.04 50.16C30.25 52.42 29.24 54.11 27.94 55.06C26.63 56.01 25.04 56.23 23.61 55.8C22.19 55.37 20.98 54.31 20.43 52.79C19.87 51.28 19.96 49.31 20.55 47C21.14 44.69 22.19 42.02 23.4 39.13C24.61 36.24 25.97 33.14 27.35 30.03C28.72 26.93 30.11 23.83 31.41 20.96C32.71 18.1 33.91 15.48 34.93 13.3C35.94 11.12 36.77 9.37 37.37 8.21C37.97 7.04 38.33 6.45 38.5 6.5zM55.2 6.5C55.4 6.56 55.46 7.09 55.44 8.06C55.42 9.04 55.32 10.46 55.17 12.23C55.01 13.99 54.8 16.1 54.56 18.4C54.31 20.69 54.03 23.17 53.73 25.64C53.42 28.11 53.1 30.58 52.7 32.83C52.3 35.08 51.82 37.1 51.1 38.7C50.39 40.29 49.42 41.45 48.23 42.08C47.04 42.7 45.64 42.79 44.36 42.4C43.08 42.01 41.96 41.17 41.32 39.99C40.67 38.81 40.51 37.31 40.8 35.59C41.08 33.86 41.8 31.9 42.71 29.81C43.62 27.72 44.72 25.48 45.83 23.26C46.95 21.03 48.09 18.81 49.15 16.76C50.22 14.72 51.21 12.85 52.06 11.29C52.91 9.73 53.61 8.49 54.13 7.67C54.66 6.85 55 6.44 55.2 6.5z"/></svg></a>
+      <button class="btn btn-ghost btn-icon" id="menu-toggle" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav-list"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
     </div>
-  </nav>
+    <nav class="nav-list" id="nav-list">
+      <a class="nav" data-nav="dashboard" href="#/">Dashboard</a>
+      <a class="nav" data-nav="endpoints" href="#/endpoints">Endpoints</a>
+      <a class="nav" data-nav="interact" href="#/interact">Interact</a>
+      <a class="nav" data-nav="patches" href="#/patches">Patching</a>
+      <a class="nav" data-nav="actions" href="#/actions">Actions</a>
+      <a class="nav" data-nav="settings" href="#/settings">Settings</a>
+    </nav>
+    <div class="mast-foot">
+      <button class="nav" id="theme-toggle" type="button"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 4v16a8 8 0 0 0 0-16z" fill="currentColor"/></svg><span>Switch theme</span></button>
+      <button class="nav" id="logout" type="button"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4M15 8l4 4-4 4M19 12H9"/></svg><span>Sign out</span></button>
+    </div>
+  </header>
   <main id="view" class="view"></main>
 </div>
 
