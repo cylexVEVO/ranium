@@ -15,7 +15,7 @@ Endpoint monitoring and patch management, in the spirit of Tanium: a central ser
 - **Patching:**
   - Each agent scans for updates on start, every 4 h, and on demand.
   - The Patching page groups missing updates across the fleet, with vendor severity and a security flag.
-  - Deploy to one endpoint, a selection, or the whole fleet. Modes are *security only*, *all* or *selected packages*. Reboot policy is never, if required, or always. Deployments can be scheduled.
+  - Deploy to one endpoint, a selection, or the whole fleet. Modes are *security only*, *all* or *selected packages*. Reboot policy is never, if required, or always.
   - Each endpoint gets only the selected updates that apply to it.
   - Endpoints with nothing to install are skipped.
   - apt never removes packages during a deployment. Packages that apt keeps back are upgraded on their own when that is safe. Otherwise the job fails and says why, for example that the upgrade would remove another package or that the package is held.
@@ -23,7 +23,15 @@ Endpoint monitoring and patch management, in the spirit of Tanium: a central ser
   - Bulk updates can roll out **in waves** of N endpoints. The next wave starts only when every agent in the current one has checked back in reporting the new build.
   - An agent that isn't back on the new build within 5 minutes counts as a failure, and reaching the failure limit you set halts the rollout, leaving the remaining endpoints on their current agent.
   - Offline endpoints wait for a later wave rather than stalling the rollout.
+- **Schedules:** patch deployments and agent updates can run automatically, or once at a later time. Nothing is scheduled until you add it.
+  - Repeat weekly on the days you choose, or monthly on a weekday such as the second Tuesday, in your time zone. Create one on the Schedules page, or pick a start time in any deploy or agent update dialog.
+  - Target the whole fleet, an OS or a tag. The matching endpoints, the updates they need and the agent build are worked out when the schedule runs.
+  - Online endpoints are scanned 15 minutes before a patch run, so updates released since their last scan are included. If scans are still going when the run is due, it waits for them, at most 10 minutes from when they started. *Run now* uses the latest scan instead.
+  - Endpoints that don't come online within the start window are skipped. The window limits when installs start, not when they finish.
+  - If the server is down at the scheduled time, the run starts late if the window is still open and is otherwise recorded as missed.
+  - Endpoints still working on an earlier deployment of the same kind are left out. Patching and agent updates never run at the same time on one endpoint.
 - **Actions:** every deployment, scan and reboot is tracked per endpoint, with live streaming output, status, cancel, and expiry for endpoints that stay offline.
+- **Notifications:** push alerts to your iPhone, iPad or Mac through [brrr](https://brrr.now) when an endpoint goes offline, an action fails, a scan finds new security updates, a disk fills up, or CPU or memory usage stays high. See [Notifications](#notifications).
 - **Fast dispatch:** agents long-poll the server, so jobs start within a second without opening any inbound port on the endpoint.
 
 ## Architecture
@@ -108,11 +116,32 @@ Or install manually: `ranium-agent install --server URL --enroll-token TOKEN`. O
 | `--checkin-interval` | | `30s` | metrics interval pushed to agents |
 | `--metric-retention` | | `168h` | metric history kept |
 
+## Notifications
+
+Copy a webhook from the [brrr](https://brrr.now) app, paste it under **Settings → Notifications**, and press *Send a test*.
+
+| Event | Default | Sent when |
+|---|---|---|
+| Endpoint offline | on | an endpoint hasn't checked in for 5 minutes (configurable), and again when it is back |
+| Action failed | on | the first failure in a running action, and its result if more endpoints failed or expired or a rollout halted |
+| Action finished | off | every endpoint in an action is done, whatever the outcome (questions excluded) |
+| New security updates | on | a scan reports more security updates than the previous one |
+| Disk almost full | on | a filesystem reaches 90%; it alerts again only after dropping below 85% |
+| High CPU usage | on | CPU averages 90% or more over 10 minutes; it alerts again only after the average drops below 80% |
+| High memory usage | on | the same, for memory |
+
+- Only changes are reported: connecting a webhook doesn't alert about endpoints that are already offline, disks that are already full or usage that is already high.
+- Changes seen at the same time are combined into one message per event.
+- After the server starts, offline alerts wait for the offline time, so its own downtime doesn't raise any.
+- Tapping a notification opens the console if `--public-url` is set.
+- The server needs outbound HTTPS to `api.brrr.now`. Failed deliveries are retried for about 20 minutes.
+
 ## Security notes
 
 - **Use HTTPS in production.** Pass `--tls-cert/--tls-key` or put the server behind a TLS-terminating proxy and set `--public-url https://…` and `--secure-cookies`. Over plain HTTP, agent tokens and console sessions travel in the clear.
 - Agents enroll with a shared token (rotatable in Settings) and then get a per-endpoint credential. Only its SHA-256 hash is stored on the server.
 - The agent runs as root/SYSTEM but only executes a fixed set of job types: scan, patch, reboot and the built-in sensors. **There is no arbitrary command execution.** Package names from the server are validated before being passed to the package manager.
+- Notifications send hostnames, mount points and action names to brrr. The webhook secret is stored unencrypted in the server's database, and the console never shows it again after it is saved.
 - Console: bcrypt password, HttpOnly SameSite=Strict session cookie, a CSRF header on state-changing requests, login rate limiting, and a strict CSP.
 
 ## Notes per platform

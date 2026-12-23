@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,9 +18,10 @@ import (
 	"ranium/internal/proto"
 )
 
-func (s *Server) onlineAfter() int64 {
-	return time.Now().Add(-3*s.opt.CheckinInterval - 5*time.Second).Unix()
-}
+// onlineWindow is how recently an endpoint must have been seen to be online.
+func (s *Server) onlineWindow() time.Duration { return 3*s.opt.CheckinInterval + 5*time.Second }
+
+func (s *Server) onlineAfter() int64 { return time.Now().Add(-s.onlineWindow()).Unix() }
 
 // --- dashboard --------------------------------------------------------------
 
@@ -397,6 +399,11 @@ type createActionReq struct {
 	Filter         targetFilter    `json:"filter"`
 	ScheduledAt    int64           `json:"scheduled_at"`
 	ExpiresMinutes int             `json:"expires_minutes"`
+
+	// Set by schedules only.
+	expiresAt  int64 // absolute expiry
+	onlineOnly bool  // leave out offline endpoints, also from EndpointIDs
+	skipBusy   bool  // leave out endpoints still working on an earlier action of this kind
 }
 
 func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
@@ -404,10 +411,57 @@ func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
+	a, skipped, err := s.startAction(req, userOf(r))
+	if err != nil {
+		actionError(w, err)
+		return
+	}
+	writeJSON(w, map[string]any{"action": a, "skipped": skipped})
+}
+
+// reqError is a problem with the request itself, worded for the user.
+type reqError string
+
+func (e reqError) Error() string { return string(e) }
+
+func actionError(w http.ResponseWriter, err error) {
+	var re reqError
+	if errors.As(err, &re) {
+		httpError(w, http.StatusBadRequest, re.Error())
+		return
+	}
+	serverError(w, err)
+}
+
+// checkPatchParams validates patch params and fills in defaults.
+func checkPatchParams(p *proto.PatchParams) error {
+	switch p.Reboot {
+	case "":
+		p.Reboot = proto.RebootNever
+	case proto.RebootNever, proto.RebootIfRequired, proto.RebootAlways:
+	default:
+		return reqError("invalid reboot policy")
+	}
+	switch p.Mode {
+	case proto.PatchAll, proto.PatchSecurity:
+		p.Packages = nil
+	case proto.PatchSelected:
+		if len(p.Packages) == 0 {
+			return reqError("select at least one update")
+		}
+	default:
+		return reqError("invalid patch mode")
+	}
+	return nil
+}
+
+// startAction resolves the request's targets, creates the action and wakes the
+// endpoints. It also returns how many targets were skipped. Errors of type
+// reqError mean there was nothing to start.
+func (s *Server) startAction(req createActionReq, user string) (*Action, int, error) {
 	eps, err := s.st.Endpoints(s.onlineAfter(), req.Kind == proto.JobPatch)
 	if err != nil {
-		serverError(w, err)
-		return
+		return nil, 0, err
 	}
 	var targets []*Endpoint
 	target := req.Filter.describe()
@@ -437,6 +491,25 @@ func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
 	if req.ExpiresMinutes > 0 {
 		expires = min(req.ExpiresMinutes, 30*24*60)
 	}
+	if req.onlineOnly {
+		targets = slices.DeleteFunc(targets, func(e *Endpoint) bool { return !e.Online })
+	}
+	busy := 0
+	if req.skipBusy {
+		b, err := s.st.BusyEndpoints(req.Kind)
+		if err != nil {
+			return nil, 0, err
+		}
+		free := targets[:0]
+		for _, e := range targets {
+			if b[e.ID] {
+				busy++
+				continue
+			}
+			free = append(free, e)
+		}
+		targets = free
+	}
 	var jobs []JobSpec
 	var params any
 	skipped := 0
@@ -458,18 +531,15 @@ func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
 	case proto.JobSensor:
 		var p proto.SensorParams
 		if err := json.Unmarshal(req.Params, &p); err != nil {
-			httpError(w, http.StatusBadRequest, "invalid params")
-			return
+			return nil, 0, reqError("invalid params")
 		}
 		def, ok := proto.SensorByName(p.Sensor)
 		if !ok {
-			httpError(w, http.StatusBadRequest, "unknown sensor")
-			return
+			return nil, 0, reqError("unknown sensor")
 		}
 		p.Arg = strings.TrimSpace(p.Arg)
 		if def.ArgLabel != "" && p.Arg == "" {
-			httpError(w, http.StatusBadRequest, def.ArgLabel+" is required")
-			return
+			return nil, 0, reqError(def.ArgLabel + " is required")
 		}
 		if def.ArgLabel == "" {
 			p.Arg = ""
@@ -485,21 +555,14 @@ func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
 	case proto.JobPatch:
 		var p proto.PatchParams
 		if err := json.Unmarshal(req.Params, &p); err != nil {
-			httpError(w, http.StatusBadRequest, "invalid params")
-			return
+			return nil, 0, reqError("invalid params")
 		}
-		switch p.Reboot {
-		case "":
-			p.Reboot = proto.RebootNever
-		case proto.RebootNever, proto.RebootIfRequired, proto.RebootAlways:
-		default:
-			httpError(w, http.StatusBadRequest, "invalid reboot policy")
-			return
+		if err := checkPatchParams(&p); err != nil {
+			return nil, 0, err
 		}
 		switch p.Mode {
 		case proto.PatchAll, proto.PatchSecurity:
 			label = map[string]string{proto.PatchAll: "Install all updates", proto.PatchSecurity: "Install security updates"}[p.Mode]
-			p.Packages = nil
 			for _, e := range targets {
 				// Only target endpoints that the last scan says need something.
 				if (p.Mode == proto.PatchAll && e.UpdateCount == 0) || (p.Mode == proto.PatchSecurity && e.SecurityCount == 0) {
@@ -509,10 +572,6 @@ func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
 				jobs = append(jobs, JobSpec{EndpointID: e.ID, Params: p})
 			}
 		case proto.PatchSelected:
-			if len(p.Packages) == 0 {
-				httpError(w, http.StatusBadRequest, "select at least one update")
-				return
-			}
 			want := map[string]bool{}
 			for _, id := range p.Packages {
 				want[id] = true
@@ -535,9 +594,6 @@ func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
 			if len(p.Packages) <= 3 {
 				label = "Install " + strings.Join(p.Packages, ", ")
 			}
-		default:
-			httpError(w, http.StatusBadRequest, "invalid patch mode")
-			return
 		}
 		if p.Reboot != proto.RebootNever {
 			label += " (reboot: " + strings.ReplaceAll(p.Reboot, "_", " ") + ")"
@@ -560,16 +616,14 @@ func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if len(jobs) == 0 && missing > 0 {
-			httpError(w, http.StatusBadRequest, fmt.Sprintf("no agent binary for %d targeted endpoint(s) in %s", missing, filepath.Clean(s.opt.AgentsDir)))
-			return
+			return nil, 0, reqError(fmt.Sprintf("no agent binary for %d targeted endpoint(s) in %s", missing, filepath.Clean(s.opt.AgentsDir)))
 		}
 		params = struct{}{}
 		var p struct {
 			Rollout *proto.RolloutParams `json:"rollout"`
 		}
 		if len(req.Params) > 0 && json.Unmarshal(req.Params, &p) != nil {
-			httpError(w, http.StatusBadRequest, "invalid params")
-			return
+			return nil, 0, reqError("invalid params")
 		}
 		// Waves only make sense when there is more than one wave.
 		if ro := p.Rollout; ro != nil && ro.BatchSize >= 1 && ro.BatchSize < len(jobs) {
@@ -585,8 +639,7 @@ func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	default:
-		httpError(w, http.StatusBadRequest, "unknown action kind")
-		return
+		return nil, 0, reqError("unknown action kind")
 	}
 
 	if len(jobs) == 0 {
@@ -596,18 +649,25 @@ func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
 		} else if skipped > 0 {
 			msg = fmt.Sprintf("none of the %d targeted endpoint(s) need these updates", skipped)
 		}
-		httpError(w, http.StatusBadRequest, msg)
-		return
+		if busy > 0 {
+			msg += fmt.Sprintf("; %d endpoint(s) still have an earlier one in progress", busy)
+			if len(targets) == 0 {
+				msg = fmt.Sprintf("an earlier one is still in progress on %d endpoint(s)", busy)
+			}
+		}
+		return nil, 0, reqError(msg)
 	}
 	a := &Action{
 		Kind: req.Kind, Name: orDefault(strings.TrimSpace(req.Name), label), Params: json.RawMessage(mustJSON(params)),
-		Target: target, CreatedBy: userOf(r), NotBefore: req.ScheduledAt,
+		Target: target, CreatedBy: user, NotBefore: req.ScheduledAt,
 	}
 	start := max(req.ScheduledAt, time.Now().Unix())
 	a.ExpiresAt = start + int64(expires)*60
+	if req.expiresAt > 0 {
+		a.ExpiresAt = req.expiresAt
+	}
 	if err := s.st.CreateAction(a, jobs); err != nil {
-		serverError(w, err)
-		return
+		return nil, 0, err
 	}
 	for _, j := range jobs {
 		if !j.Pending {
@@ -625,7 +685,7 @@ func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSON(w, map[string]any{"action": a, "skipped": skipped})
+	return a, skipped + busy, nil
 }
 
 func actionID(w http.ResponseWriter, r *http.Request) (int64, bool) { return jobID(w, r) }
@@ -815,7 +875,13 @@ func (s *Server) outdatedAgents() int {
 func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 	tok, _ := s.st.Setting("enroll_token")
 	u := s.publicURL(r)
+	notifications, err := s.notifyView()
+	if err != nil {
+		serverError(w, err)
+		return
+	}
 	writeJSON(w, map[string]any{
+		"notifications":    notifications,
 		"enroll_token":     tok,
 		"server_url":       u,
 		"checkin_interval": int(s.opt.CheckinInterval.Seconds()),

@@ -276,6 +276,210 @@ async function createAction(req, { quiet = false } = {}) {
   } catch (e) { toast(e.message, 'error'); return null; }
 }
 
+// ---------------------------------------------------------------- schedules
+// "When" controls shared by the deploy, agent update and schedule dialogs.
+const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const WEEK_ORDER = [1, 2, 3, 4, 5, 6, 0]; // Monday first
+const WEEKS = ['', 'First', 'Second', 'Third', 'Fourth', 'Last'];
+const WINDOWS = [[60, '1 hour'], [120, '2 hours'], [240, '4 hours'], [480, '8 hours'], [1440, '24 hours'], [4320, '3 days'], [10080, '7 days']];
+const REBOOTS = [['never', 'Never reboot'], ['if_required', 'Reboot if required'], ['always', 'Always reboot']];
+const localTZ = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+const optionsHTML = (pairs, cur) => pairs.map(([v, l]) => `<option value="${esc(v)}" ${String(v) === String(cur) ? 'selected' : ''}>${esc(l)}</option>`).join('');
+
+function whenText(s) {
+  if (s.freq === 'once') return `Once, ${fmtTime(s.at)}`;
+  const tz = s.tz === localTZ ? '' : ` (${s.tz})`;
+  const names = WEEK_ORDER.filter((d) => s.days.includes(d)).map((d) => DAYS[d]);
+  if (s.freq === 'monthly') return `${WEEKS[s.week]} ${names.join(', ')} of the month at ${s.time}${tz}`;
+  const days = names.length === 7 ? 'Every day' : names.length === 5 && !s.days.includes(0) && !s.days.includes(6) ? 'Weekdays' : `Every ${names.join(', ')}`;
+  return `${days} at ${s.time}${tz}`;
+}
+
+function whenHTML({ now = false, repeat = true, value = {} }) {
+  const freq = value.freq || (now ? 'now' : 'weekly');
+  const days = value.days || [0];
+  const tz = value.tz || localTZ;
+  const window = value.window_minutes || 240;
+  const windows = WINDOWS.some(([m]) => m === window) ? WINDOWS : [...WINDOWS, [window, `${window} minutes`]].sort((a, b) => a[0] - b[0]);
+  // datetime-local takes local time without a zone.
+  const at = value.at ? new Date(value.at * 1000 - new Date(value.at * 1000).getTimezoneOffset() * 60000).toISOString().slice(0, 16) : '';
+  const time = `<label>Time<input type="time" name="time" value="${esc(value.time || '02:00')}" required><span class="faint" style="font-weight:400">${esc(tz)}</span></label>`;
+  return `<div class="when" data-tz="${esc(tz)}">
+    <label>Start<select name="freq">${optionsHTML([...(now ? [['now', 'Now']] : []), ['once', 'Once, at a later time'], ...(repeat ? [['weekly', 'Automatically, every week'], ['monthly', 'Automatically, every month']] : [])], freq)}</select></label>
+    <div data-when="once"><label>Date and time<input type="datetime-local" name="at" value="${at}"></label></div>
+    <div data-when="weekly"><div class="field-label">Days</div><div class="days">${WEEK_ORDER.map((d) => `<label class="inline"><input type="checkbox" name="day" value="${d}" ${days.includes(d) ? 'checked' : ''}>${DAYS[d].slice(0, 3)}</label>`).join('')}</div></div>
+    <div data-when="monthly" class="grid g2"><label>Week<select name="week">${optionsHTML([1, 2, 3, 4, 5].map((n) => [n, WEEKS[n]]), value.week || 2)}</select></label>
+      <label>Day<select name="mday">${optionsHTML(WEEK_ORDER.map((d) => [d, DAYS[d]]), days[0])}</select></label></div>
+    <div data-when="later" class="grid g2"><div data-when="repeat">${time}</div>
+      <label>Start window<select name="window">${optionsHTML(windows, window)}</select><span class="faint" style="font-weight:400">Endpoints offline for this long are skipped</span></label></div>
+  </div>`;
+}
+
+// Wires up whenHTML; the returned function reads it: null for "now".
+function initWhen(el, onChange = () => {}) {
+  const f = (n) => $(`[name=${n}]`, el);
+  const sync = () => {
+    const v = f('freq').value;
+    const show = { once: v === 'once', weekly: v === 'weekly', monthly: v === 'monthly', later: v !== 'now', repeat: v === 'weekly' || v === 'monthly' };
+    $$('[data-when]', el).forEach((x) => { x.hidden = !show[x.dataset.when]; });
+    onChange(v);
+  };
+  f('freq').addEventListener('change', sync);
+  sync();
+  return () => {
+    const freq = f('freq').value;
+    if (freq === 'now') return null;
+    const base = { freq, window_minutes: +f('window').value };
+    if (freq === 'once') return { ...base, at: f('at').value ? Math.floor(new Date(f('at').value).getTime() / 1000) : 0 };
+    const days = freq === 'monthly' ? [+f('mday').value] : $$('[name=day]:checked', el).map((x) => +x.value);
+    return { ...base, days, week: freq === 'monthly' ? +f('week').value : 0, time: f('time').value, tz: $('.when', el).dataset.tz };
+  };
+}
+
+// Creates the schedule, or replaces the one with this id. Throws on error.
+async function saveSchedule(req, id) {
+  const s = id ? await api('PUT', `/api/schedules/${id}`, req) : await post('/api/schedules', req);
+  toast(s.enabled ? `${s.name}: next run ${fmtTime(s.next_run)}` : `${s.name} saved; it is turned off`, 'ok');
+  return s;
+}
+
+// Starts an action now, or schedules it, from a dialog holding whenHTML.
+async function startOrSchedule(el, close, when, req) {
+  if (!when) {
+    const a = await createAction(req);
+    if (a) { close(); location.hash = `#/actions/${a.id}`; }
+    return;
+  }
+  try {
+    await saveSchedule({ ...req, ...when });
+    close(); location.hash = '#/schedules';
+  } catch (e) { $('.form-error', el).textContent = e.message; }
+}
+
+function scheduleModal({ schedule: s, endpoints, onDone }) {
+  const p = s?.params || {}, ro = p.rollout;
+  const targets = [['{}', 'All endpoints'], ...['linux', 'windows'].map((os) => [JSON.stringify({ os }), `${titleCase(os)} endpoints`]),
+    ...[...new Set(endpoints.flatMap((e) => e.tags))].sort().map((tag) => [JSON.stringify({ tag }), `Tagged ${tag}`])];
+  let target = JSON.stringify(s?.filter || {});
+  if (s?.endpoint_ids?.length) {
+    target = 'ids';
+    targets.push(['ids', scheduleTarget(s, endpoints)]);
+  } else if (!targets.some(([v]) => v === target)) targets.push([target, scheduleTarget(s, endpoints)]);
+  const modes = [['security', 'Security updates only'], ['all', 'All available updates'], ...(p.mode === 'selected' ? [['selected', `Selected: ${p.packages.length > 3 ? `${p.packages.length} updates` : p.packages.join(', ')}`]] : [])];
+  modal({
+    title: s ? 'Edit schedule' : 'New schedule',
+    body: `
+      <div class="grid g2">
+        <label>What to do<select name="kind">${optionsHTML([['patch', 'Install updates'], ['update_agent', 'Update Ranium agents']], s?.kind)}</select></label>
+        <label>Target<select name="target">${optionsHTML(targets, target)}</select></label>
+      </div>
+      <div class="grid g2" data-kind="patch">
+        <label>Updates<select name="mode">${optionsHTML(modes, p.mode)}</select></label>
+        <label>Reboot<select name="reboot">${optionsHTML(REBOOTS, p.reboot || 'if_required')}</select></label>
+      </div>
+      <div class="grid g2" data-kind="update_agent">
+        <label>Endpoints per wave<input type="number" name="batch" min="0" value="${ro ? ro.batch_size : s ? 0 : 5}"><span class="faint" style="font-weight:400">0 updates all at once</span></label>
+        <label>Halt after this many failures<input type="number" name="fails" min="1" value="${ro ? ro.max_failures : 1}"><span class="faint" style="font-weight:400">Applies to waves</span></label>
+      </div>
+      ${whenHTML({ value: s || {} })}
+      <label>Name (optional)<input name="name" maxlength="200" value="${esc(s?.name || '')}" placeholder="e.g. Weekly security updates"></label>
+      <p class="muted" style="margin:0">Endpoints and the updates they need are worked out when the schedule runs, so machines added later are included if they match the target. Before installing updates, online endpoints are scanned for new ones.</p>
+      <div class="form-error"></div>`,
+    foot: `<button class="btn" data-close type="button">Cancel</button><button class="btn btn-primary" data-go type="button">${s ? 'Save' : 'Create schedule'}</button>`,
+    onMount: (el, close) => {
+      const f = (n) => $(`[name=${n}]`, el);
+      const sync = () => $$('[data-kind]', el).forEach((x) => { x.hidden = x.dataset.kind !== f('kind').value; });
+      f('kind').addEventListener('change', sync);
+      sync();
+      const readWhen = initWhen(el);
+      $('[data-go]', el).addEventListener('click', async () => {
+        const kind = f('kind').value, mode = f('mode').value, batch = +f('batch').value || 0;
+        const params = kind === 'patch'
+          ? { mode, reboot: f('reboot').value, packages: mode === 'selected' ? p.packages : undefined }
+          : batch > 0 ? { rollout: { batch_size: batch, max_failures: Math.max(1, +f('fails').value || 1) } } : {};
+        const ids = f('target').value === 'ids';
+        const when = readWhen();
+        // Saving a finished one-off with a new time turns it back on.
+        const enabled = !s || s.enabled || (s.freq === 'once' && when.at !== s.at);
+        try {
+          await saveSchedule({ kind, name: f('name').value, params, endpoint_ids: ids ? s.endpoint_ids : undefined, filter: ids ? {} : JSON.parse(f('target').value), ...when, enabled }, s?.id);
+          close(); onDone();
+        } catch (e) { $('.form-error', el).textContent = e.message; }
+      });
+    },
+  });
+}
+
+function scheduleTarget(s, endpoints) {
+  if (s.endpoint_ids?.length) {
+    const e = s.endpoint_ids.length === 1 && endpoints.find((x) => x.id === s.endpoint_ids[0]);
+    return e ? e.hostname : `${plural(s.endpoint_ids.length, 'selected endpoint')}`;
+  }
+  const f = s.filter || {};
+  const bits = [f.os && `${titleCase(f.os)} endpoints`, f.tag && `Tagged ${f.tag}`, f.pkg_manager && `Using ${f.pkg_manager}`, f.query && `Matching “${f.query}”`, f.online_only && 'Online'].filter(Boolean);
+  return bits.join(', ') || 'All endpoints';
+}
+function scheduleWhat(s) {
+  const p = s.params || {};
+  if (s.kind === 'update_agent') return `Agent updates, ${p.rollout ? `in waves of ${p.rollout.batch_size}` : 'all at once'}`;
+  const what = { all: 'All updates', security: 'Security updates', selected: (p.packages || []).slice(0, 3).join(', ') + (p.packages?.length > 3 ? ` +${p.packages.length - 3}` : '') }[p.mode];
+  return `${what}, ${{ never: 'never reboot', if_required: 'reboot if required', always: 'always reboot' }[p.reboot]}`;
+}
+
+function viewSchedules(el) {
+  let list = [], endpoints = [];
+  el.innerHTML = `<div class="band"><div class="page-head"><h1>Schedules</h1><span class="sub">Automatic and future patching and agent updates</span><span class="spacer"></span>
+      <button class="btn btn-primary" data-act="new" type="button">New schedule…</button></div></div><div class="body">
+    <div class="table-wrap"><table><thead><tr><th>On</th><th>Schedule</th><th class="hide-sm">Target</th><th>When</th><th class="hide-sm">Last run</th><th></th></tr></thead><tbody id="sc-body"></tbody></table></div></div>`;
+  const last = (s) => {
+    if (!s.last_run) return 'Never';
+    return `${s.last_action_id ? `<a class="name" href="#/actions/${s.last_action_id}">${ago(s.last_run)}</a>` : ago(s.last_run)}${s.last_result ? `<div class="small">${esc(s.last_result)}</div>` : ''}`;
+  };
+  const load = async () => {
+    [list, endpoints] = await Promise.all([get('/api/schedules'), get('/api/endpoints')]);
+    const body = $('#sc-body', el), state = JSON.stringify(list);
+    if (!el.isConnected) return; // left the page while loading
+    if (body.contains(document.activeElement) && state === load.drawn) return; // keep keyboard focus
+    load.drawn = state;
+    body.innerHTML = list.length ? list.map((s) => `<tr>
+      <td><input type="checkbox" data-toggle="${s.id}" ${s.enabled ? 'checked' : ''} ${s.freq === 'once' && !s.enabled && s.at <= Date.now() / 1000 ? 'disabled title="This one-off time has passed. Edit it to pick a new one."' : ''} aria-label="${esc(s.name)} is on"></td>
+      <td><strong>${esc(s.name)}</strong><div class="faint small">${esc(scheduleWhat(s))}</div></td>
+      <td class="muted hide-sm">${esc(scheduleTarget(s, endpoints))}</td>
+      <td>${esc(whenText(s))}<div class="faint small">${s.next_run ? (s.freq === 'once' ? ago(s.next_run) : `Next ${esc(fmtTime(s.next_run))}`) : s.freq === 'once' && s.last_run ? 'Finished' : 'Off'}</div></td>
+      <td class="faint hide-sm" style="min-width:90px">${last(s)}</td>
+      <td class="right nowrap">${s.freq === 'once' ? '' : `<button class="btn btn-sm btn-row" data-run="${s.id}" type="button">Run now</button>`}<button class="btn btn-sm btn-row" data-edit="${s.id}" type="button">Edit</button><button class="btn btn-sm btn-ghost btn-danger" data-del="${s.id}" type="button">Delete</button></td></tr>`).join('')
+      : '<tr><td colspan="6"><div class="empty"><strong>Nothing is scheduled</strong>Updates are installed only when you deploy them. Create a schedule to do it automatically, or once at a later time.</div></td></tr>';
+  };
+  const refresh = () => load().catch((e) => toast(e.message, 'error'));
+  const find = (id) => list.find((s) => s.id === +id);
+  el.addEventListener('change', async (e) => {
+    const s = find(e.target.dataset.toggle);
+    if (!s) return;
+    try { await saveSchedule({ ...s, enabled: e.target.checked }, s.id); } catch (err) { toast(err.message, 'error'); }
+    load.drawn = '';
+    refresh();
+  });
+  el.addEventListener('click', async (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.act === 'new') scheduleModal({ endpoints, onDone: refresh });
+    if (b.dataset.edit) scheduleModal({ schedule: find(b.dataset.edit), endpoints, onDone: refresh });
+    if (b.dataset.run) {
+      const s = find(b.dataset.run);
+      if (!(await confirmModal('Run now', `Start “${esc(s.name)}” now on ${esc(scheduleTarget(s, endpoints))}? ${esc(scheduleWhat(s))}. ${s.kind === 'patch' ? "This goes by each endpoint's latest scan. " : ''}Its next scheduled run stays as it is.`, 'Run now'))) return;
+      try { trackAction((await post(`/api/schedules/${s.id}/run`)).action); } catch (err) { toast(err.message, 'error'); }
+      refresh();
+    }
+    if (b.dataset.del) {
+      const s = find(b.dataset.del);
+      if (!(await confirmModal('Delete schedule', `Delete “${esc(s.name)}”? Actions it already started are not affected.`, 'Delete', true))) return;
+      try { await api('DELETE', `/api/schedules/${s.id}`); toast('Schedule deleted', 'ok'); } catch (err) { toast(err.message, 'error'); }
+      refresh();
+    }
+  });
+  return poller(load, 10000);
+}
+
 function patchModal({ target, endpointIds, filter, packages, count }) {
   const selected = packages && packages.length;
   modal({
@@ -287,26 +491,19 @@ function patchModal({ target, endpointIds, filter, packages, count }) {
         <label class="radio-card"><input type="radio" name="mode" value="security" checked><div>Security updates only<small>Packages flagged by the vendor as security fixes (apt -security pocket, dnf advisories, Windows security/critical). Not available on Alpine.</small></div></label>
         <label class="radio-card"><input type="radio" name="mode" value="all"><div>All available updates<small>Upgrades every package that has a newer version / every applicable Windows update.</small></div></label>
       </div></div>`}
-      <div class="grid g2">
-        <label>Reboot<select name="reboot">
-          <option value="never">Never reboot</option>
-          <option value="if_required" selected>Reboot if required</option>
-          <option value="always">Always reboot</option></select></label>
-        <label>Start<input type="datetime-local" name="when"><span class="faint" style="font-weight:400">Leave empty to start now</span></label>
-      </div>
+      <label>Reboot<select name="reboot">${optionsHTML(REBOOTS, 'if_required')}</select></label>
+      ${whenHTML({ now: true, repeat: !selected })}
       <label>Action name (optional)<input name="name" placeholder="e.g. December security rollup"></label>
       <div class="form-error"></div>`,
     foot: '<button class="btn" data-close type="button">Cancel</button><button class="btn btn-primary" data-go type="button">Deploy</button>',
     onMount: (el, close) => {
+      const readWhen = initWhen(el, (v) => { $('[data-go]', el).textContent = v === 'now' ? 'Deploy' : 'Schedule'; });
       $('[data-go]', el).addEventListener('click', async () => {
         const mode = selected ? 'selected' : $('input[name=mode]:checked', el).value;
-        const when = $('input[name=when]', el).value;
-        const a = await createAction({
+        await startOrSchedule(el, close, readWhen(), {
           kind: 'patch', name: $('input[name=name]', el).value, endpoint_ids: endpointIds, filter,
-          scheduled_at: when ? Math.floor(new Date(when).getTime() / 1000) : 0,
           params: { mode, reboot: $('select[name=reboot]', el).value, packages: selected ? packages.map((p) => p.id) : undefined },
         });
-        if (a) { close(); location.hash = `#/actions/${a.id}`; }
       });
     },
   });
@@ -330,6 +527,7 @@ function agentUpdateModal({ target, endpointIds, filter, count }) {
         <label>Endpoints per wave<input type="number" name="batch" min="1" max="${Math.max(1, count)}" value="${batch}"><span class="faint" style="font-weight:400" id="au-n"></span></label>
         <label>Halt after this many failures<input type="number" name="fails" min="1" value="1"><span class="faint" style="font-weight:400">Remaining endpoints are left on their current agent</span></label>
       </div>
+      ${whenHTML({ now: true })}
       <div class="form-error"></div>`,
     foot: '<button class="btn" data-close type="button">Cancel</button><button class="btn btn-primary" data-go type="button">Start update</button>',
     onMount: (el, close) => {
@@ -341,11 +539,11 @@ function agentUpdateModal({ target, endpointIds, filter, count }) {
       };
       el.addEventListener('input', sync);
       sync();
+      const readWhen = initWhen(el, (v) => { $('[data-go]', el).textContent = v === 'now' ? 'Start update' : 'Schedule'; });
       $('[data-go]', el).addEventListener('click', async () => {
         const waves = $('input[name=mode]:checked', el).value === 'waves';
         const params = waves ? { rollout: { batch_size: Math.max(1, +$('input[name=batch]', el).value || 1), max_failures: Math.max(1, +$('input[name=fails]', el).value || 1) } } : {};
-        const a = await createAction({ kind: 'update_agent', endpoint_ids: endpointIds, filter, params });
-        if (a) { close(); location.hash = `#/actions/${a.id}`; }
+        await startOrSchedule(el, close, readWhen(), { kind: 'update_agent', endpoint_ids: endpointIds, filter, params });
       });
     },
   });
@@ -391,6 +589,7 @@ const routes = [
   [/^\/interact\/?$/, 'interact', viewInteract],
   [/^\/interact\/(\d+)$/, 'interact', viewInteract],
   [/^\/patches\/?$/, 'patches', viewPatches],
+  [/^\/schedules\/?$/, 'schedules', viewSchedules],
   [/^\/actions\/?$/, 'actions', viewActions],
   [/^\/actions\/(\d+)$/, 'actions', viewAction],
   [/^\/settings\/?$/, 'settings', viewSettings],
@@ -416,8 +615,9 @@ function route() {
     const m = path.match(re);
     if (m) {
       $$('.nav').forEach((a) => a.classList.toggle('active', a.dataset.nav === nav));
-      const el = $('#view');
-      el.innerHTML = '';
+      // A fresh element each time, so listeners a view puts on it go away with it.
+      const old = $('#view'), el = old.cloneNode(false);
+      old.replaceWith(el);
       current = { cleanup: fn(el, ...m.slice(1)) };
       window.scrollTo(0, 0);
       return;
@@ -1244,6 +1444,10 @@ function viewSettings(el) {
         <div><div class="copy-field"><code>${esc(s.enroll_token)}</code>${copyButton(s.enroll_token)}<button class="btn btn-danger" id="s-rotate" type="button">Rotate…</button></div></div>
       </section>
       <section class="section">
+        <div><h2>Notifications</h2><p class="muted">Push alerts to your iPhone, iPad or Mac with <a href="https://brrr.now" target="_blank" rel="noopener">brrr</a>. Hostnames and action names are sent through brrr's service.</p></div>
+        <form id="s-notif" class="stack"></form>
+      </section>
+      <section class="section">
         <div><h2>Admin password</h2><p class="muted">At least 8 characters.</p></div>
         <form id="s-pw" class="stack pw-form">
           <label>Current password<input type="password" name="current" autocomplete="current-password" required></label>
@@ -1252,6 +1456,7 @@ function viewSettings(el) {
           <button class="btn" type="submit">Update password</button>
         </form>
       </section>`;
+    drawNotifications(s.notifications);
     $('#s-upd-agents')?.addEventListener('click', () => agentUpdateModal({ target: 'All endpoints', filter: {}, count: s.outdated_agents }));
     $('#s-rotate').addEventListener('click', async () => {
       if (!(await confirmModal('Rotate enrollment token', 'Installers using the current token will stop working.', 'Rotate', true))) return;
@@ -1265,6 +1470,46 @@ function viewSettings(el) {
         await post('/api/settings/password', { current: f.get('current'), new: f.get('new') });
         e.target.reset(); $('#s-pw-err').textContent = ''; toast('Password updated', 'ok');
       } catch (err) { $('#s-pw-err').textContent = err.message; }
+    });
+  };
+  const drawNotifications = (n) => {
+    const form = $('#s-notif');
+    form.innerHTML = `
+      ${n.last_error ? `<div class="callout"><span><strong>The last notification failed:</strong> ${esc(n.last_error)}</span></div>` : ''}
+      <label>Webhook<input type="password" name="webhook" autocomplete="off" spellcheck="false" ${n.configured ? '' : 'required'}
+        placeholder="${n.configured ? `Connected, ends in ${esc(n.webhook_hint)}. Paste another to replace it` : 'https://api.brrr.now/v1/…, from the brrr app'}"></label>
+      <div><div class="field-label">Notify me about</div><div class="radio-cards">
+        ${n.events.map((ev) => `<label class="radio-card"><input type="checkbox" name="${esc(ev.key)}" ${ev.enabled ? 'checked' : ''}><div>${esc(ev.label)}<small>${esc(ev.description)}</small></div></label>`).join('')}
+      </div></div>
+      <label class="inline">Report an endpoint offline after <input type="number" name="offline_minutes" min="1" max="1440" required value="${n.offline_minutes}" style="width:80px"> minutes</label>
+      ${n.links ? '' : '<p class="muted small">Start the server with <code>--public-url</code> to have notifications open the console when tapped.</p>'}
+      <div class="form-error"></div>
+      <div class="toolbar" style="margin:0">
+        <button class="btn btn-primary" type="submit">${n.configured ? 'Save' : 'Connect'}</button>
+        ${n.configured ? `<button class="btn" data-test type="button">Send a test</button><button class="btn btn-danger" data-off type="button">Disconnect…</button>` : ''}
+        ${n.last_sent ? `<span class="faint small">Last sent ${esc(ago(n.last_sent))}</span>` : ''}
+      </div>`;
+    const fail = (e) => { $('.form-error', form).textContent = e.message; };
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const events = Object.fromEntries(n.events.map((ev) => [ev.key, form.elements[ev.key].checked]));
+      try {
+        drawNotifications(await api('PUT', '/api/settings/notifications', {
+          webhook: form.elements.webhook.value, events, offline_minutes: Number(form.elements.offline_minutes.value),
+        }));
+        toast(n.configured ? 'Notification settings saved' : 'Connected. Send a test to check it', 'ok');
+      } catch (err) { fail(err); }
+    };
+    $('[data-test]', form)?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      $('.form-error', form).textContent = '';
+      try { await post('/api/settings/notifications/test'); toast('Test notification sent', 'ok'); } catch (err) { fail(err); }
+      btn.disabled = false;
+    });
+    $('[data-off]', form)?.addEventListener('click', async () => {
+      if (!(await confirmModal('Disconnect brrr', 'Notifications stop until you add a webhook again.', 'Disconnect', true))) return;
+      try { drawNotifications(await api('DELETE', '/api/settings/notifications')); toast('Notifications disconnected', 'ok'); } catch (err) { fail(err); }
     });
   };
   get('/api/settings').then(draw).catch((e) => { $('#s-body').textContent = e.message; });

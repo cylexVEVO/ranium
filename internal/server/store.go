@@ -68,6 +68,17 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS jobs_ep_status ON jobs(endpoint_id, status);
 CREATE INDEX IF NOT EXISTS jobs_action ON jobs(action_id);
+CREATE TABLE IF NOT EXISTS schedules (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  spec TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  next_run INTEGER NOT NULL DEFAULT 0,
+  last_run INTEGER NOT NULL DEFAULT 0,
+  last_action_id INTEGER NOT NULL DEFAULT 0,
+  last_result TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, expires_at INTEGER NOT NULL);
 `
 
@@ -82,8 +93,21 @@ func OpenStore(path string) (*Store, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
-	if err := addColumn(db, "actions", "note", `TEXT NOT NULL DEFAULT ''`); err != nil {
-		return nil, fmt.Errorf("migrate: %w", err)
+	for _, c := range []struct{ table, col, def string }{
+		{"actions", "note", `TEXT NOT NULL DEFAULT ''`},
+		// Notification state (notify.go). Actions from before it existed count
+		// as notified; CreateAction sets 0 on new ones.
+		{"actions", "notified", `INTEGER NOT NULL DEFAULT 1`},
+		{"actions", "notified_failures", `INTEGER NOT NULL DEFAULT 0`},
+		{"endpoints", "alerts", `TEXT NOT NULL DEFAULT ''`},
+		// The scan before a scheduled patch run (schedule.go).
+		{"schedules", "scan_for", `INTEGER NOT NULL DEFAULT 0`},
+		{"schedules", "scan_at", `INTEGER NOT NULL DEFAULT 0`},
+		{"schedules", "scan_action_id", `INTEGER NOT NULL DEFAULT 0`},
+	} {
+		if err := addColumn(db, c.table, c.col, c.def); err != nil {
+			return nil, fmt.Errorf("migrate: %w", err)
+		}
 	}
 	return &Store{db: db}, nil
 }
@@ -393,7 +417,7 @@ func (s *Store) CreateAction(a *Action, jobs []JobSpec) error {
 	}
 	defer tx.Rollback()
 	a.CreatedAt = now()
-	res, err := tx.Exec(`INSERT INTO actions(kind,name,params,target,created_by,created_at,not_before,expires_at) VALUES(?,?,?,?,?,?,?,?)`,
+	res, err := tx.Exec(`INSERT INTO actions(kind,name,params,target,created_by,created_at,not_before,expires_at,notified) VALUES(?,?,?,?,?,?,?,?,0)`,
 		a.Kind, a.Name, string(a.Params), a.Target, a.CreatedBy, a.CreatedAt, a.NotBefore, a.ExpiresAt)
 	if err != nil {
 		return err
@@ -553,7 +577,16 @@ func (s *Store) Job(id int64) (*JobRow, error) {
 	return j, nil
 }
 
+// restartGrace is how long after a patch or agent-update job reports its result
+// the endpoint may still be about to reboot or restart its agent.
+const restartGrace = 60
+
 // DispatchJobs atomically claims the endpoint's runnable jobs.
+//
+// Patch and agent-update jobs never overlap on an endpoint: the agent restarts
+// as soon as it has replaced itself, which would kill a running installation,
+// and a reboot after patching would interrupt an agent update. The later one
+// stays queued until the earlier one is over.
 func (s *Store) DispatchJobs(ctx context.Context, endpointID string) ([]proto.Job, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -562,17 +595,31 @@ func (s *Store) DispatchJobs(ctx context.Context, endpointID string) ([]proto.Jo
 	defer tx.Rollback()
 	t := now()
 	rows, err := tx.QueryContext(ctx, `SELECT j.id, a.kind, j.params FROM jobs j JOIN actions a ON a.id=j.action_id
-	   WHERE j.endpoint_id=? AND j.status='queued' AND a.not_before<=? AND a.expires_at>? ORDER BY j.id`, endpointID, t, t)
+	   WHERE j.endpoint_id=? AND j.status='queued' AND a.not_before<=? AND a.expires_at>?
+	     AND NOT (a.kind IN ('patch','update_agent') AND EXISTS (
+	       SELECT 1 FROM jobs o JOIN actions oa ON oa.id=o.action_id
+	       WHERE o.endpoint_id=j.endpoint_id AND oa.kind IN ('patch','update_agent') AND oa.kind<>a.kind
+	         AND ((o.status='running' AND (oa.kind='patch' OR o.started_at>?)) OR (o.status IN ('succeeded','failed') AND o.finished_at>?))))
+	   ORDER BY j.id`, endpointID, t, t, t-1800, t-restartGrace)
 	if err != nil {
 		return nil, err
 	}
 	var jobs []proto.Job
+	exclusive := "" // the first of patch / update_agent found; the other kind waits
 	for rows.Next() {
 		var j proto.Job
 		var p string
 		if err := rows.Scan(&j.ID, &j.Type, &p); err != nil {
 			rows.Close()
 			return nil, err
+		}
+		if j.Type == proto.JobPatch || j.Type == proto.JobUpdateAgent {
+			if exclusive == "" {
+				exclusive = j.Type
+			}
+			if j.Type != exclusive {
+				continue
+			}
 		}
 		j.Params = json.RawMessage(p)
 		jobs = append(jobs, j)

@@ -30,13 +30,14 @@ type Options struct {
 }
 
 type Server struct {
-	st   *Store
-	opt  Options
-	hub  *hub
-	live *liveHub
-	bins binaryCache
-	mux  *http.ServeMux
-	fail failLimiter
+	st    *Store
+	opt   Options
+	hub   *hub
+	live  *liveHub
+	bins  binaryCache
+	mux   *http.ServeMux
+	fail  failLimiter
+	notif *notifier
 }
 
 func New(st *Store, opt Options) (*Server, error) {
@@ -47,6 +48,7 @@ func New(st *Store, opt Options) (*Server, error) {
 		opt.MetricRetention = 7 * 24 * time.Hour
 	}
 	s := &Server{st: st, opt: opt, hub: newHub(), live: newLiveHub(), mux: http.NewServeMux(), fail: failLimiter{m: map[string][]time.Time{}}}
+	s.notif = newNotifier(st, opt.PublicURL, s.onlineWindow())
 	if err := s.bootstrap(); err != nil {
 		return nil, err
 	}
@@ -91,9 +93,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
-// RunHousekeeping expires stale jobs and prunes history until ctx ends.
+// RunHousekeeping expires stale jobs, prunes history and drives rollouts and
+// schedules until ctx ends.
 func (s *Server) RunHousekeeping(ctx context.Context) {
 	go s.runRollouts(ctx)
+	go s.notif.run(ctx)
+	go s.runSchedules(ctx)
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
 	for {
@@ -146,10 +151,18 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/actions/{id}", s.ui(s.getAction))
 	m.HandleFunc("POST /api/actions/{id}/cancel", s.ui(s.cancelAction))
 	m.HandleFunc("GET /api/actions/{id}/answers", s.ui(s.actionAnswers))
+	m.HandleFunc("GET /api/schedules", s.ui(s.listSchedules))
+	m.HandleFunc("POST /api/schedules", s.ui(s.saveSchedule))
+	m.HandleFunc("PUT /api/schedules/{id}", s.ui(s.saveSchedule))
+	m.HandleFunc("DELETE /api/schedules/{id}", s.ui(s.deleteSchedule))
+	m.HandleFunc("POST /api/schedules/{id}/run", s.ui(s.runScheduleNow))
 	m.HandleFunc("GET /api/jobs/{id}", s.ui(s.getJob))
 	m.HandleFunc("GET /api/settings", s.ui(s.getSettings))
 	m.HandleFunc("POST /api/settings/rotate-enroll-token", s.ui(s.rotateEnrollToken))
 	m.HandleFunc("POST /api/settings/password", s.ui(s.changePassword))
+	m.HandleFunc("PUT /api/settings/notifications", s.ui(s.putNotifications))
+	m.HandleFunc("DELETE /api/settings/notifications", s.ui(s.deleteNotifications))
+	m.HandleFunc("POST /api/settings/notifications/test", s.ui(s.testNotification))
 	m.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { httpError(w, http.StatusNotFound, "not found") })
 
 	// Static console.

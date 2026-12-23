@@ -21,7 +21,7 @@ import (
 //   - Only online endpoints are put in a wave. A queued job its endpoint
 //     doesn't pick up within rolloutPickupWait (it went offline) is expired
 //     without counting as a failure. Offline endpoints wait until they come
-//     back or the action expires.
+//     back or the action expires, and endpoints being patched until that is done.
 const (
 	rolloutTick       = 5 * time.Second
 	rolloutVerifyWait = 5 * time.Minute
@@ -98,7 +98,7 @@ type rolloutJob struct {
 	id, createdAt, finishedAt, lastSeen int64
 	endpoint, status, result            string
 	wantSHA, haveSHA                    string
-	exists                              bool
+	exists, patching                    bool
 }
 
 // AdvanceRollout verifies finished jobs, halts on too many failures and
@@ -117,17 +117,20 @@ func (s *Store) AdvanceRollout(actionID int64, onlineAfter int64) ([]string, err
 		return nil, err
 	}
 	defer tx.Rollback()
+	t := now()
 	rows, err := tx.Query(`SELECT j.id, j.endpoint_id, j.status, j.result, j.created_at, j.finished_at,
 	    coalesce(json_extract(j.params,'$.sha256'),''), coalesce(json_extract(e.info,'$.agent_sha256'),''),
-	    coalesce(e.last_seen,0), e.id IS NOT NULL
-	  FROM jobs j LEFT JOIN endpoints e ON e.id=j.endpoint_id WHERE j.action_id=? ORDER BY j.id`, actionID)
+	    coalesce(e.last_seen,0), e.id IS NOT NULL,
+	    EXISTS (SELECT 1 FROM jobs o JOIN actions oa ON oa.id=o.action_id WHERE o.endpoint_id=j.endpoint_id AND oa.kind='patch'
+	      AND (o.status='running' OR (o.status='queued' AND oa.not_before<=? AND oa.expires_at>?)))
+	  FROM jobs j LEFT JOIN endpoints e ON e.id=j.endpoint_id WHERE j.action_id=? ORDER BY j.id`, t, t, actionID)
 	if err != nil {
 		return nil, err
 	}
 	var jobs []*rolloutJob
 	for rows.Next() {
 		j := &rolloutJob{}
-		if err := rows.Scan(&j.id, &j.endpoint, &j.status, &j.result, &j.createdAt, &j.finishedAt, &j.wantSHA, &j.haveSHA, &j.lastSeen, &j.exists); err != nil {
+		if err := rows.Scan(&j.id, &j.endpoint, &j.status, &j.result, &j.createdAt, &j.finishedAt, &j.wantSHA, &j.haveSHA, &j.lastSeen, &j.exists, &j.patching); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -135,7 +138,6 @@ func (s *Store) AdvanceRollout(actionID int64, onlineAfter int64) ([]string, err
 	}
 	rows.Close()
 
-	t := now()
 	exec := func(q string, args ...any) error { _, err := tx.Exec(q, args...); return err }
 	failures, inflight := 0, 0
 	var pending []*rolloutJob
@@ -197,8 +199,8 @@ func (s *Store) AdvanceRollout(actionID int64, onlineAfter int64) ([]string, err
 			if len(woken) == ro.BatchSize {
 				break
 			}
-			if !j.exists || j.lastSeen < onlineAfter {
-				continue // offline: try again in a later wave
+			if !j.exists || j.lastSeen < onlineAfter || j.patching {
+				continue // offline or busy: try again in a later wave
 			}
 			// created_at doubles as "queued at" for the pickup timeout.
 			if err := exec(`UPDATE jobs SET status='queued', created_at=? WHERE id=? AND status='pending'`, t, j.id); err != nil {
