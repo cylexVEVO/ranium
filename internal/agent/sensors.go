@@ -80,16 +80,16 @@ func (a *Agent) runSensor(ctx context.Context, p proto.SensorParams) ([]string, 
 	case "top_processes":
 		return topProcesses(ctx)
 	case "logged_in_users":
-		us, err := host.UsersWithContext(ctx)
+		users, err := loggedInUsers(ctx)
 		if err != nil {
 			return nil, err
 		}
 		seen := map[string]bool{}
 		var rows []string
-		for _, u := range us {
-			if !seen[u.User] {
-				seen[u.User] = true
-				rows = append(rows, u.User)
+		for _, u := range users {
+			if !seen[u] {
+				seen[u] = true
+				rows = append(rows, u)
 			}
 		}
 		if len(rows) == 0 {
