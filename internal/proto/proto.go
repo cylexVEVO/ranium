@@ -11,6 +11,7 @@ const (
 	JobSensor = "sensor" // answer a question (run a sensor) and return rows
 	// JobUpdateAgent replaces the agent binary with the one the server serves.
 	JobUpdateAgent = "update_agent"
+	JobHardening   = "hardening" // run the configuration checks and report them
 )
 
 // Job statuses.
@@ -48,6 +49,7 @@ type SystemInfo struct {
 	AgentVersion    string   `json:"agent_version"`
 	AgentSHA256     string   `json:"agent_sha256,omitempty"`
 	PatchPolicy     int      `json:"patch_policy,omitempty"` // PatchPolicyVersion, 0 on older agents
+	Hardening       int      `json:"hardening,omitempty"`    // HardeningVersion, 0 on older agents
 	CPUModel        string   `json:"cpu_model"`
 	CPUCores        int      `json:"cpu_cores"`
 	MemTotal        uint64   `json:"mem_total"`

@@ -115,7 +115,7 @@ func OpenStore(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1) // SQLite: serialize writers, avoids SQLITE_BUSY
-	if _, err := db.Exec(schema + softwareSchema); err != nil {
+	if _, err := db.Exec(schema + softwareSchema + hardeningSchema); err != nil {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 	for _, c := range []struct{ table, col, def string }{
@@ -404,7 +404,8 @@ func (s *Store) DeleteEndpoint(id string) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, q := range []string{`DELETE FROM endpoints WHERE id=?`, `DELETE FROM metrics WHERE endpoint_id=?`, `DELETE FROM jobs WHERE endpoint_id=?`, `DELETE FROM software_hosts WHERE endpoint_id=?`} {
+	for _, q := range []string{`DELETE FROM endpoints WHERE id=?`, `DELETE FROM metrics WHERE endpoint_id=?`, `DELETE FROM jobs WHERE endpoint_id=?`, `DELETE FROM software_hosts WHERE endpoint_id=?`,
+		`DELETE FROM hardening_reports WHERE endpoint_id=?`, `DELETE FROM hardening_accepted WHERE endpoint_id=?`} {
 		if _, err := tx.Exec(q, id); err != nil {
 			return err
 		}

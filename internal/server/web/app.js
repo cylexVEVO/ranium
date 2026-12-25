@@ -3,6 +3,7 @@ import { lineChart } from './chart.js';
 import { endpointExpander } from './expand.js';
 import { softwareViews } from './software.js';
 import { vulnViews } from './vulns.js';
+import { hardeningViews } from './hardening.js';
 
 // ---------------------------------------------------------------- utilities
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -136,7 +137,7 @@ function progressText(a) {
   if (c.cancelled) bits.push(`${c.cancelled} cancelled`);
   return bits.join(', ');
 }
-const KIND_LABEL = { patch: 'Patch', scan: 'Scan', reboot: 'Reboot', sensor: 'Question', update_agent: 'Agent update' };
+const KIND_LABEL = { patch: 'Patch', scan: 'Scan', reboot: 'Reboot', sensor: 'Question', update_agent: 'Agent update', hardening: 'Configuration check' };
 
 function copyButton(text) {
   return `<button class="btn" data-copy="${esc(text)}" type="button">Copy</button>`;
@@ -275,7 +276,7 @@ async function createAction(req, { quiet = false } = {}) {
   try {
     const r = await post('/api/actions', req);
     if (!quiet) {
-      const why = req.kind === 'update_agent' ? 'already up to date' : 'nothing to install';
+      const why = req.kind === 'update_agent' ? 'already up to date' : req.kind === 'hardening' ? 'the agent needs updating' : 'nothing to install';
       const extra = (r.skipped ? ` (${r.skipped} endpoint(s) skipped: ${why})` : '') + leftOutText(r.action.left_out);
       if (r.action.not_before > Date.now() / 1000) toast(`Action #${r.action.id} scheduled for ${fmtTime(r.action.not_before)} on ${r.action.total} endpoint(s)${extra}`, 'ok');
       else trackAction(r.action, extra);
@@ -739,6 +740,7 @@ let current = null; // { cleanup }
 const expander = (...a) => endpointExpander({ $, esc, icon, plural }, ...a);
 const { tabs, viewCVEs, viewCVE, mountEndpointCVEs, mountAdvisorySettings } = vulnViews({ $, esc, get, api, post, ago, fmtTime, plural: (...a) => plural(...a), poller, toast, confirmModal, expander });
 const { viewSoftware, viewSoftwareDetail, mountEndpointSoftware } = softwareViews({ tabs, $, esc, get, ago, fmtTime, plural: (...a) => plural(...a), onlinePill, poller, toast, expander });
+const { viewHardening, viewCheck, mountEndpointHardening } = hardeningViews({ $, esc, get, post, ago, fmtTime, plural: (...a) => plural(...a), poller, toast, modal, createAction });
 const routes = [
   [/^\/?$/, 'dashboard', viewDashboard],
   [/^\/endpoints\/?$/, 'endpoints', viewEndpoints],
@@ -750,6 +752,8 @@ const routes = [
   [/^\/software\/cves$/, 'software', viewCVEs],
   [/^\/cves\/(CVE-[\d-]+)$/, 'software', viewCVE],
   [/^\/software\/([^/]+)\/([^/]+)$/, 'software', viewSoftwareDetail],
+  [/^\/hardening\/?$/, 'hardening', viewHardening],
+  [/^\/hardening\/([\w-]+)$/, 'hardening', viewCheck],
   [/^\/schedules\/?$/, 'schedules', viewSchedules],
   [/^\/actions\/?$/, 'actions', viewActions],
   [/^\/actions\/(\d+)$/, 'actions', viewAction],
@@ -875,6 +879,7 @@ function viewDashboard(el) {
       $('#d-facts').innerHTML = fact('#/endpoints', `${s.online} of ${s.total}`, 'online')
         + fact('#/patches', s.total_updates, `${s.total_updates === 1 ? 'update' : 'updates'} on ${plural(s.needs_updates, 'endpoint')}`)
         + fact('#/endpoints?filter=reboot', s.reboot_required, 'waiting to reboot')
+        + (s.misconfigured ? fact('#/hardening', s.misconfigured, `${s.misconfigured === 1 ? 'endpoint' : 'endpoints'} with a risky configuration`, 'alert') : '')
         + (s.server_update ? fact('#/settings', esc(s.server_update), 'server update available') : '')
         + fact('#/endpoints', bad, bad ? `scan ${bad === 1 ? 'problem' : 'problems'} (${s.scan_errors} failed, ${s.stale_scans} older than 24h)` : 'scan problems', bad ? 'alert' : '');
       if (!plate.contains(document.activeElement)) drawPlate();
@@ -1053,7 +1058,7 @@ function viewEndpoint(el, id) {
   let range = 3600;
   const st = { ep: null, selected: new Set(), updFilter: '' };
   el.innerHTML = '<div class="band"><h1>&nbsp;</h1></div>';
-  let mounted = false, closeMenu = () => {}, closeSoftware = () => {}, closeCVEs = () => {};
+  let mounted = false, closeMenu = () => {}, closeSoftware = () => {}, closeCVEs = () => {}, closeHardening = () => {};
 
   const mount = () => {
     el.innerHTML = `
@@ -1097,11 +1102,13 @@ function viewEndpoint(el, id) {
         <div id="upd-err"></div>
         <div class="table-wrap"><table><thead><tr><th class="check"><input type="checkbox" id="upd-all" aria-label="Select all updates"></th><th>Update</th><th class="hide-sm">Installed</th><th>Available</th><th>Severity</th><th class="hide-sm">Source</th></tr></thead><tbody id="upd-body"></tbody></table></div></div>
       <div class="panel"><h2>Recent jobs</h2><div class="table-wrap"><table><thead><tr><th>Action</th><th>Status</th><th>Started</th><th class="hide-sm">Duration</th><th></th></tr></thead><tbody id="ep-jobs"></tbody></table></div></div>
+      <div class="panel" id="ep-hardening"></div>
       <div class="panel" id="ep-cves"></div>
       <div class="panel" id="ep-software"></div>
       </div>`;
     mounted = true;
     closeMenu = initMenu($('#ep-menu'));
+    closeHardening = mountEndpointHardening($('#ep-hardening'), id, () => st.ep.hostname);
     closeCVEs = mountEndpointCVEs($('#ep-cves'), id);
     closeSoftware = mountEndpointSoftware($('#ep-software'), id);
     renderProcs();
@@ -1330,7 +1337,7 @@ function viewEndpoint(el, id) {
 
   const s1 = poller(load, 5000);
   const s2 = poller(loadCharts, 30000);
-  return () => { s1(); s2(); liveStop(); closeMenu(); closeCVEs(); closeSoftware(); document.removeEventListener('visibilitychange', onVisibility); };
+  return () => { s1(); s2(); liveStop(); closeMenu(); closeHardening(); closeCVEs(); closeSoftware(); document.removeEventListener('visibilitychange', onVisibility); };
 }
 
 // ---------------------------------------------------------------- interact

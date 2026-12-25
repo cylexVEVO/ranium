@@ -42,6 +42,7 @@ type Agent struct {
 	live   bool // a process stream is running
 
 	software softwareState
+	hardenMu sync.Mutex // one run of the configuration checks at a time
 }
 
 func New(cfg *Config) *Agent {
@@ -85,11 +86,12 @@ func (a *Agent) Run(ctx context.Context) error {
 func (a *Agent) session(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	errc := make(chan error, 4)
+	errc := make(chan error, 5)
 	go func() { errc <- a.checkinLoop(ctx) }()
 	go func() { errc <- a.pollLoop(ctx) }()
 	go func() { errc <- a.scanLoop(ctx) }()
 	go func() { errc <- a.softwareLoop(ctx) }()
+	go func() { errc <- a.hardeningLoop(ctx) }()
 	select {
 	case err := <-errc:
 		return err
@@ -315,6 +317,9 @@ func (a *Agent) execJob(ctx context.Context, j proto.Job, out io.Writer) (result
 			return res, rebootNow, nil
 		}
 		return res, nil, nil
+
+	case proto.JobHardening:
+		return nil, nil, a.checkHardening(ctx, out)
 
 	case proto.JobReboot:
 		fmt.Fprintln(out, "Rebooting in 10 seconds.")

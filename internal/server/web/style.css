@@ -61,6 +61,11 @@ code, .mono { font-family: var(--mono); font-size: 13px; }
 .cv-cover { margin-bottom: 18px; }
 .cv-cover summary { cursor: pointer; }
 .cv-tools:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.evidence { margin: 2px 0; padding: 0; list-style: none; }
+.evidence li + li { margin-top: 2px; }
+.advice { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 16px 48px; margin: 20px 0 32px; }
+.advice h3 { margin-bottom: 4px; }
+.advice p { margin: 0; max-width: 68ch; overflow-wrap: anywhere; }
 .cd-summary { max-width: 90ch; margin-top: 0; }
 .num { font-variant-numeric: tabular-nums; }
 .right { text-align: right; }
@@ -414,9 +419,10 @@ pre.output { margin: 0; background: #101010; color: #dedede; border: 1px solid v
 @media (max-width: 940px) {
   .selbar { left: 12px; right: 12px; bottom: 12px; transform: none; overflow-x: auto; }
 }
-@media (max-width: 920px) {
-  .mast { gap: 24px; }
-  .nav-list { gap: 17px; }
+@media (max-width: 960px) {
+  .mast { gap: 16px; }
+  .nav-list { gap: 11px; }
+  .mast-foot { gap: 14px; }
 }
 @media (max-width: 800px) {
   :root { --pad: 16px; }

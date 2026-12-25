@@ -15,6 +15,7 @@ Endpoint monitoring and patch management, in the spirit of Tanium: a central ser
   - Covers dpkg, rpm and apk packages, and Windows programs installed for all users.
   - Agents collect the list on start, every hour and after patching, and send it only when it has changed or the server doesn't have it.
 - **CVE matching (off by default):** lists known vulnerabilities in installed packages, with severity, affected endpoints and the fixed version if there is one, across the fleet and per endpoint. See [CVE matching](#cve-matching).
+- **Hardening:** finds settings that weaken an endpoint's security, such as SSH logins with a password, a firewall that is off or files that any user can change. Each finding says what was found, why it matters and how to fix it, and can be accepted as a known risk. See [Hardening](#hardening).
 - **Interact (questions):** ask every endpoint, or a filtered set, a question and get grouped answers in about a second. Examples: installed version of a package, matching packages, service status, listening ports, top processes, logged-in users, file exists, file SHA-256, reboot pending, uptime.
 - **Patching:**
   - Each agent scans for updates on start, every 4 h, and on demand.
@@ -252,13 +253,30 @@ Anything not covered is shown as *not covered*, never as having no vulnerabiliti
   - Ubuntu's FIPS packages aren't covered.
 - Turning it off deletes the downloaded data.
 
+## Hardening
+
+Agents check their endpoint's configuration shortly after they start, every hour, and when you press *Check now* on its page or *Check all endpoints* on the **Hardening** page. Ranium only reports: it never changes a setting.
+
+| | Checks |
+|---|---|
+| All | services that often have no password (Redis, MongoDB, the Docker API and others) and unencrypted ones (Telnet, FTP) listening on the network, Secure Boot, whether the agent reaches the server over verified HTTPS |
+| Linux | SSH (root and password logins, empty passwords, outdated algorithms), accounts without a password or with user ID 0, outdated password hashes, sudo and doas rules without a password, access to password and key files, files run by root that others can change, setuid shells and interpreters, sticky bits, the Docker socket, firewall, kernel settings, SELinux or AppArmor, unsigned package repositories |
+| Windows | firewall, virus protection, SMB 1 and signing, Remote Desktop without NLA, User Account Control, guest account, stored logon password, WDigest, LM and NTLMv1, LSA protection, elevated installers, BitLocker (workstations only) |
+
+- A check that can't be completed is shown as *couldn't check* with the reason, never as passed.
+- **Accepting a finding** on an endpoint covers what it lists at that moment. If something else turns up in the same check, it is a problem again. A check can also be accepted for all endpoints, whatever it finds.
+- The dashboard counts endpoints with critical or high findings that aren't accepted.
+- **Limits:** the firewall check only sees the endpoint's own firewall and looks for rules that drop incoming connections by default. The checks for listening services can't tell whether a password is set. SSH `Match` blocks are checked one at a time, not in combination. Kernel settings, SELinux, AppArmor and Secure Boot are skipped in containers, which share them with the host.
+- Agents from before this feature need updating first.
+
 ## Security notes
 
 - **Use HTTPS in production.** Pass `--tls-cert/--tls-key` or put the server behind a TLS-terminating proxy and set `--public-url https://…` and `--secure-cookies`. Over plain HTTP, agent tokens and console sessions travel in the clear.
 - Agents enroll with a shared token (rotatable in Settings) and then get a per-endpoint credential. Only its SHA-256 hash is stored on the server.
-- The agent runs as root/SYSTEM but only executes a fixed set of job types: scan, patch, reboot and the built-in sensors. **There is no arbitrary command execution.** Package names and patch rule patterns from the server are validated before being passed to the package manager.
+- The agent runs as root/SYSTEM but only executes a fixed set of job types: scan, patch, reboot, agent update, configuration check and the built-in sensors. **There is no arbitrary command execution.** Package names and patch rule patterns from the server are validated before being passed to the package manager.
 - The console can start a server update but not choose what is installed: the root helper always takes the latest release from the repository `install.sh` was run for, and reads nothing the server wrote.
 - Agents report the name, version, architecture, source package and publisher of installed software. It is stored in the server's database until the endpoint is removed, and is never sent anywhere else.
+- Hardening results contain account names, file paths, repository addresses (without passwords) and listening services, but never a password or hash. They are stored in the server's database until the endpoint is removed, and show where an endpoint is weak: protect the console and backups of the database accordingly.
 - CVE matching, once turned on, makes the server download files from `osv-vulnerabilities.storage.googleapis.com` (Google Cloud Storage) or your `--advisory-url`. Matching happens on the server and the software list is not sent, but the requests show which of the five supported distributions you run. The files are checked for size and integrity, and only text is taken from them.
 - Notifications send hostnames, mount points and action names to brrr. The webhook secret is stored unencrypted in the server's database, and the console never shows it again after it is saved.
 - Console: bcrypt password, HttpOnly SameSite=Strict session cookie, a CSRF header on state-changing requests, login rate limiting, and a strict CSP.
