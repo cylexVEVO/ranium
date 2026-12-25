@@ -1,6 +1,6 @@
 // Software inventory views. app.js passes in its helpers, so the two modules
 // don't import each other.
-export function softwareViews({ $, esc, get, ago, fmtTime, plural, onlinePill, poller, toast }) {
+export function softwareViews({ tabs, $, esc, get, ago, fmtTime, plural, onlinePill, poller, toast }) {
   const KINDS = { deb: 'dpkg', rpm: 'rpm', apk: 'apk', windows: 'Windows' };
   const PAGE = 100;
   const search = { q: '', kind: '' }; // kept while moving between pages
@@ -28,7 +28,7 @@ export function softwareViews({ $, esc, get, ago, fmtTime, plural, onlinePill, p
   }
 
   function viewSoftware(el) {
-    el.innerHTML = `<div class="band"><div class="page-head"><h1>Software</h1><span class="sub" id="sw-sub"></span></div></div><div class="body">
+    el.innerHTML = `<div class="band"><div class="page-head"><h1>Software</h1>${tabs('#/software')}<span class="sub" id="sw-sub"></span></div></div><div class="body">
       <div class="toolbar"><input class="search" type="search" placeholder="Name and version, e.g. openssl 3.0" id="sw-q" value="${esc(search.q)}" aria-label="Search software">
         <select id="sw-kind" aria-label="Kind of software"><option value="">All kinds</option></select><span class="faint small" id="sw-n"></span></div>
       <div class="table-wrap"><table><thead><tr><th>Software</th><th class="hide-sm">Kind</th><th>Versions</th><th class="right">Endpoints</th></tr></thead><tbody id="sw-body"></tbody></table></div></div>`;

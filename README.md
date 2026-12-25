@@ -14,6 +14,7 @@ Endpoint monitoring and patch management, in the spirit of Tanium: a central ser
 - **Software inventory:** what is installed where, including on endpoints that are offline. The Software page lists every package and program with its versions and endpoint counts. Search by name and version, such as `openssl 3.0`, and open a result to see the endpoints. Each endpoint's page has its own list and says when it was collected.
   - Covers dpkg, rpm and apk packages, and Windows programs installed for all users.
   - Agents collect the list on start, every hour and after patching, and send it only when it has changed or the server doesn't have it.
+- **CVE matching (off by default):** lists known vulnerabilities in installed packages, with severity, affected endpoints and the fixed version if there is one, across the fleet and per endpoint. See [CVE matching](#cve-matching).
 - **Interact (questions):** ask every endpoint, or a filtered set, a question and get grouped answers in about a second. Examples: installed version of a package, matching packages, service status, listening ports, top processes, logged-in users, file exists, file SHA-256, reboot pending, uptime.
 - **Patching:**
   - Each agent scans for updates on start, every 4 h, and on demand.
@@ -127,6 +128,7 @@ Or install manually: `ranium-agent install --server URL --enroll-token TOKEN`. O
 | `--tls-cert` / `--tls-key` | `RANIUM_TLS_CERT` / `_KEY` | | serve HTTPS directly |
 | `--admin-password` | `RANIUM_ADMIN_PASSWORD` | | (re)set admin password at start |
 | `--update-repo` | `RANIUM_UPDATE_REPO` | `cylexVEVO/ranium` | GitHub repository checked for new releases, or `off` |
+| `--advisory-url` | `RANIUM_ADVISORY_URL` | OSV.dev's public export | Where CVE matching downloads advisories from. Nothing is downloaded until you turn it on |
 | `--secure-cookies` | `RANIUM_SECURE_COOKIES=1` | | set behind a TLS proxy |
 | `--checkin-interval` | | `30s` | metrics interval pushed to agents |
 | `--metric-retention` | | `168h` | metric history kept |
@@ -151,6 +153,33 @@ Copy a webhook from the [brrr](https://brrr.now) app, paste it under **Settings 
 - Tapping a notification opens the console if `--public-url` is set.
 - The server needs outbound HTTPS to `api.brrr.now`. Failed deliveries are retried for about 20 minutes.
 
+## CVE matching
+
+Turn it on under **Settings → CVE matching**. The server then downloads the distributions' own security advisories, as republished by [OSV.dev](https://osv.dev), and compares them with the software inventory. Results are under **Software → CVEs** and on each endpoint's page.
+
+| Endpoint | Covered |
+|---|---|
+| Ubuntu | Yes, including CVEs without a fix, and fixes that need Ubuntu Pro (marked as such) |
+| Debian 12 and later | Yes, including CVEs without a fix |
+| Alpine, AlmaLinux, Rocky Linux | Yes, but only CVEs that the distribution has fixed. It doesn't publish the others |
+| Releases past their end of life | Older CVEs only, with a warning |
+| Fedora, and testing or rolling releases such as Debian sid and Alpine edge | No: there are no advisories for them |
+| Red Hat Enterprise Linux | No: advisories are per product stream, which can't be told from the installed packages |
+| Windows | No: matching programs to CVEs by name would be guesswork. Windows Update still reports missing security updates |
+
+Anything not covered is shown as *not covered*, never as having no vulnerabilities.
+
+- **Matching** uses the distribution's advisories and version ordering, so a backported fix counts as fixed even though the upstream version looks old.
+- **Severity** is the distribution's own rating if it has one, and otherwise the CVSS 3 score. CVEs that only have a CVSS 4 score, or none, are *not rated*. AlmaLinux and Rocky Linux rate an advisory as a whole, so all its CVEs share that rating.
+- **Downloads:** only for distributions your endpoints run. The first one is about 1 GB for Ubuntu, 100 MB for Debian and 10 MB for each of the others. It is unpacked as it arrives, not stored; what is kept takes about 100 MB for everything. After that the server checks once a day and downloads only the records that changed.
+- **Failures:** Settings shows when each distribution was last refreshed and any error. The previous data stays in use, and the server tries again every hour.
+- **Without internet access**, copy `<distribution>/all.zip` from `https://osv-vulnerabilities.storage.googleapis.com` for `Alpine`, `AlmaLinux`, `Rocky Linux`, `Debian` and `Ubuntu` to an internal web server, and set `--advisory-url` to it. The web server must support range requests and send an `ETag`, as nginx and Apache do.
+- **Limits:**
+  - Older kernels that are still installed are listed too, until they are removed. Matching looks at what is installed, not at what is running.
+  - Packages from other vendors are left out on AlmaLinux and Rocky Linux, and counted on the endpoint's page. dpkg doesn't record where a package came from, so a package from a PPA or another repository is matched as if it were the distribution's.
+  - Ubuntu's FIPS packages aren't covered.
+- Turning it off deletes the downloaded data.
+
 ## Security notes
 
 - **Use HTTPS in production.** Pass `--tls-cert/--tls-key` or put the server behind a TLS-terminating proxy and set `--public-url https://…` and `--secure-cookies`. Over plain HTTP, agent tokens and console sessions travel in the clear.
@@ -158,6 +187,7 @@ Copy a webhook from the [brrr](https://brrr.now) app, paste it under **Settings 
 - The agent runs as root/SYSTEM but only executes a fixed set of job types: scan, patch, reboot and the built-in sensors. **There is no arbitrary command execution.** Package names from the server are validated before being passed to the package manager.
 - The console can start a server update but not choose what is installed: the root helper always takes the latest release from the repository `install.sh` was run for, and reads nothing the server wrote.
 - Agents report the name, version, architecture, source package and publisher of installed software. It is stored in the server's database until the endpoint is removed, and is never sent anywhere else.
+- CVE matching, once turned on, makes the server download files from `osv-vulnerabilities.storage.googleapis.com` (Google Cloud Storage) or your `--advisory-url`. Matching happens on the server and the software list is not sent, but the requests show which of the five supported distributions you run. The files are checked for size and integrity, and only text is taken from them.
 - Notifications send hostnames, mount points and action names to brrr. The webhook secret is stored unencrypted in the server's database, and the console never shows it again after it is saved.
 - Console: bcrypt password, HttpOnly SameSite=Strict session cookie, a CSRF header on state-changing requests, login rate limiting, and a strict CSP.
 

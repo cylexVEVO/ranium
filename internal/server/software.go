@@ -101,6 +101,8 @@ func (b bitset) clear(i int) {
 	}
 }
 
+func (b bitset) has(i int) bool { return i/64 < len(b) && b[i/64]&(1<<(i%64)) != 0 }
+
 func (b *bitset) or(o bitset) {
 	for len(*b) < len(o) {
 		*b = append(*b, 0)
