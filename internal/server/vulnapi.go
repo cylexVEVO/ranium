@@ -194,14 +194,16 @@ func addNames(to, more []string) []string {
 	return slices.Compact(slices.Sorted(slices.Values(append(slices.Clip(to), more...))))
 }
 
-// vulnDetail lists the installed versions a CVE affects, and where they are.
+// vulnDetail lists the installed versions a CVE affects, where they are, and
+// what to deploy to fix them.
 func (s *Server) vulnDetail(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("cve")
-	refs, err := s.softwareRefs()
+	eps, err := s.st.Endpoints(s.onlineAfter(), true)
 	if err != nil {
 		serverError(w, err)
 		return
 	}
+	refs := refsOf(eps)
 	rep := s.vulns.current()
 	if rep == nil {
 		httpError(w, http.StatusNotFound, "CVE matching is turned off, or hasn't run yet")
@@ -256,7 +258,8 @@ func (s *Server) vulnDetail(w http.ResponseWriter, r *http.Request) {
 		}
 		return cmp.Or(cmp.Compare(a.Distribution, b.Distribution), cmp.Compare(a.Packages[0], b.Packages[0]), cmp.Compare(len(b.Endpoints), len(a.Endpoints)), cmp.Compare(a.Version, b.Version))
 	})
-	writeJSON(w, map[string]any{"id": c.id, "severity": sevNames[c.severity], "summary": s.vulns.summary(c.record), "endpoints": c.endpoints, "likely": c.likely, "affected": affected})
+	writeJSON(w, map[string]any{"id": c.id, "severity": sevNames[c.severity], "summary": s.vulns.summary(c.record), "endpoints": c.endpoints, "likely": c.likely, "affected": affected,
+		"fix": s.planFix(rep, c.cveInfo, eps)})
 }
 
 func (m *vulnMatcher) advisoryLink(src *advisorySource, f finding, release string) (name, link string) {

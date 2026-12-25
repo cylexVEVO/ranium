@@ -624,14 +624,22 @@ func (s *Server) softwareRefs() (map[string]softwareRef, error) {
 	if err != nil {
 		return nil, err
 	}
+	return refsOf(eps), nil
+}
+
+func refOf(e *Endpoint) softwareRef {
+	return softwareRef{ID: e.ID, Hostname: e.Hostname, Online: e.Online}
+}
+
+func refsOf(eps []*Endpoint) map[string]softwareRef {
 	refs := make(map[string]softwareRef, len(eps))
 	for _, e := range eps {
 		if e.isDevice() {
 			continue // devices have no software inventory
 		}
-		refs[e.ID] = softwareRef{ID: e.ID, Hostname: e.Hostname, Online: e.Online}
+		refs[e.ID] = refOf(e)
 	}
-	return refs, nil
+	return refs
 }
 
 // endpointSoftware lists one endpoint's software. collected_at is 0 if it has

@@ -1,6 +1,6 @@
 // CVE views. app.js passes in its helpers, so the two modules don't import
 // each other.
-export function vulnViews({ $, esc, get, api, post, ago, fmtTime, plural, poller, toast, confirmModal, expander }) {
+export function vulnViews({ $, esc, get, api, post, ago, fmtTime, plural, poller, toast, confirmModal, patchModal, expander }) {
   const SEVERITIES = [['critical', 'Critical', 'critical'], ['high', 'High', 'serious'], ['medium', 'Medium', 'warning'], ['low', 'Low', 'info'], ['negligible', 'Negligible', ''], ['unknown', 'Not rated', '']];
   const badge = (sev) => { const s = SEVERITIES.find(([k]) => k === sev) || ['', sev, '']; return `<span class="badge ${s[2]}">${esc(s[1])}</span>`; };
   const STATUS = { covered: 'Covered', ended: 'Only older CVEs', pending: 'Not downloaded yet', not_covered: 'Not covered', no_software: 'No software reported' };
@@ -102,17 +102,25 @@ export function vulnViews({ $, esc, get, api, post, ago, fmtTime, plural, poller
   }
 
   function viewCVE(el, id) {
-    el.innerHTML = `<div class="band"><div class="crumb"><a href="#/software/cves">CVEs</a></div><div class="page-head"><h1>${esc(id)}</h1><span id="cd-sev"></span><span class="sub" id="cd-sub"></span></div></div>
+    el.innerHTML = `<div class="band"><div class="crumb"><a href="#/software/cves">CVEs</a></div><div class="page-head"><h1>${esc(id)}</h1><span id="cd-sev"></span><span class="sub" id="cd-sub"></span><span class="spacer"></span>
+      <button class="btn btn-primary" id="cd-fix" type="button" hidden>Deploy fix…</button></div></div>
       <div class="body" id="cd-body"><div class="muted">Loading…</div></div>`;
+    let plan;
+    $('#cd-fix').addEventListener('click', () => patchModal({
+      title: `Deploy fix for ${id}`, name: `Fix ${id}`, target: plural(plan.endpoints.length, 'affected endpoint'), endpointIds: plan.endpoints, count: plan.endpoints.length,
+      packages: plan.packages.map((p) => ({ id: p, label: p })),
+    }));
     return poller(async () => {
       let d;
       try { d = await get(`/api/vulnerabilities/${encodeURIComponent(id)}`); } catch (e) {
-        if (el.isConnected) { $('#cd-sev').innerHTML = ''; $('#cd-body').innerHTML = `<div class="empty"><strong>${esc(e.message)}</strong><a href="#/software/cves">Back to CVEs</a></div>`; }
+        if (el.isConnected) { $('#cd-fix').hidden = true; $('#cd-sev').innerHTML = ''; $('#cd-body').innerHTML = `<div class="empty"><strong>${esc(e.message)}</strong><a href="#/software/cves">Back to CVEs</a></div>`; }
         throw e;
       }
       if (!el.isConnected) return;
       $('#cd-sev').innerHTML = badge(d.severity);
       $('#cd-sub').textContent = [d.endpoints || !d.likely ? `${plural(d.endpoints, 'endpoint')} affected` : '', d.likely ? `${plural(d.likely, 'endpoint')} likely affected` : ''].filter(Boolean).join(', ');
+      plan = d.fix;
+      $('#cd-fix').hidden = !plan.endpoints.length;
       const hosts = (a) => { const show = a.endpoints.slice(0, 20); return show.map((e) => `<a href="#/endpoints/${esc(e.id)}">${esc(e.hostname)}</a>`).join(', ') + (a.endpoints.length > show.length ? ` <span class="faint">and ${a.endpoints.length - show.length} more</span>` : ''); };
       $('#cd-body').innerHTML = `${d.summary ? `<p class="cd-summary">${esc(d.summary)}</p>` : ''}
         ${d.likely ? '<p class="muted small">Likely: there are no advisories for the endpoint\'s own distribution, but another one lists this CVE for the same version of the package. The endpoint\'s distribution may have fixed it without changing that version, so check its own security pages.</p>' : ''}
@@ -120,7 +128,9 @@ export function vulnViews({ $, esc, get, api, post, ago, fmtTime, plural, poller
         ${d.affected.map((a) => `<tr><td class="wrap">${names(a.packages)} <span class="mono">${esc(a.version)}</span>${a.likely ? ` ${LIKELY}` : ''}<div class="faint small">${esc([a.likely ? `Compared with ${a.distribution}` : a.distribution, a.module && `module ${a.module}`].filter(Boolean).join(', '))}</div></td><td class="wrap">${fixFor({ ...a, likely: a.likely && a.distribution })}</td>
           <td class="wrap">${hosts(a)}</td><td class="hide-sm">${badge(a.severity)}<div class="small"><a href="${esc(a.url)}" target="_blank" rel="noopener">${esc(a.advisory || 'Advisory')}</a></div></td></tr>`).join('')}
         </tbody></table></div>
-        <p class="muted small">Install fixes from <a href="#/patches">Patching</a>. A fixed kernel only takes effect after a restart, and the old one stays listed until it is removed. The endpoints' software lists can be a few hours behind.</p>`;
+        ${plan.left.length ? `<section><div class="card-head"><h2>${plan.endpoints.length ? 'Not fixed by deploying' : 'Nothing to deploy'}</h2></div>
+        <div class="table-wrap"><table><thead><tr><th>Why</th><th>Endpoints</th></tr></thead><tbody>${plan.left.map((l) => `<tr><td class="wrap">${esc(l.reason)}</td><td class="wrap">${hosts(l)}</td></tr>`).join('')}</tbody></table></div></section>` : ''}
+        <p class="muted small">Fixes are matched with the updates each endpoint found in its latest scan. A fixed kernel only takes effect after a restart, and the old one stays listed until it is removed. The endpoints' software lists can be a few hours behind.</p>`;
     }, 30000);
   }
 
