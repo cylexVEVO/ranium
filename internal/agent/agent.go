@@ -303,10 +303,11 @@ func (a *Agent) execJob(ctx context.Context, j proto.Job, out io.Writer) (result
 		case need:
 			fmt.Fprintln(out, "A reboot is required to finish applying updates.")
 		}
+		res, _ := json.Marshal(proto.PatchResult{Reboot: reboot})
 		if reboot {
-			return nil, rebootNow, nil
+			return res, rebootNow, nil
 		}
-		return nil, nil, nil
+		return res, nil, nil
 
 	case proto.JobReboot:
 		fmt.Fprintln(out, "Rebooting in 10 seconds.")

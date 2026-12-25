@@ -140,6 +140,16 @@ type RolloutParams struct {
 	MaxFailures int `json:"max_failures"`
 }
 
+// PatchRollout makes a patch deployment proceed in waves (action params).
+type PatchRollout struct {
+	RolloutParams
+	CanaryTag   string   `json:"canary_tag,omitempty"`   // endpoints with this tag go first, as their own stage
+	SoakMinutes int      `json:"soak_minutes,omitempty"` // wait between waves
+	Services    []string `json:"services,omitempty"`     // must be running after patching
+	// Canaries is how many jobs belong to the canary stage; set by the server.
+	Canaries int `json:"canaries,omitempty"`
+}
+
 // UpdateAgentParams names the binary to download from /download/<File>.
 type UpdateAgentParams struct {
 	File   string `json:"file"`
@@ -201,6 +211,12 @@ type PatchParams struct {
 	Mode     string   `json:"mode"`
 	Packages []string `json:"packages,omitempty"` // Update.ID values when Mode == selected
 	Reboot   string   `json:"reboot"`
+}
+
+// PatchResult is the result of a successful patch job. Agents that predate it
+// report none; the server then goes by the job's output.
+type PatchResult struct {
+	Reboot bool `json:"reboot"` // the agent reboots the endpoint right after reporting this
 }
 
 type SensorParams struct {
