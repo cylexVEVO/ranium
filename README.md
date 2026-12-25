@@ -39,7 +39,7 @@ Endpoint monitoring and patch management, in the spirit of Tanium: a central ser
   - Online endpoints are scanned 15 minutes before a patch run, so updates released since their last scan are included. If scans are still going when the run is due, it waits for them, at most 10 minutes from when they started. *Run now* uses the latest scan instead.
   - Endpoints that don't come online within the start window are skipped. The window limits when installs start, not when they finish.
   - If the server is down at the scheduled time, the run starts late if the window is still open and is otherwise recorded as missed.
-  - Endpoints still working on an earlier deployment of the same kind are left out. Patching and agent updates never run at the same time on one endpoint, and an agent update also waits for the health check of a patch rollout.
+  - Endpoints still working on an earlier deployment of the same kind are left out. Patching, agent updates and reboots never run at the same time on one endpoint. Agent updates and reboots also wait for the health check of a patch rollout; a reboot that has waited for an hour expires.
 - **Actions:** every deployment, scan and reboot is tracked per endpoint, with live streaming output, status, cancel, and expiry for endpoints that stay offline.
 - **Notifications:** push alerts to your iPhone, iPad or Mac through [brrr](https://brrr.now) when an endpoint goes offline, an action fails, a scan finds new security updates, a disk fills up, or CPU or memory usage stays high. See [Notifications](#notifications).
 - **Fast dispatch:** agents long-poll the server, so jobs start within a second without opening any inbound port on the endpoint.
@@ -135,6 +135,7 @@ Or install manually: `ranium-agent install --server URL --enroll-token TOKEN`. O
 | `--update-repo` | `RANIUM_UPDATE_REPO` | `cylexVEVO/ranium` | GitHub repository checked for new releases, or `off` |
 | `--advisory-url` | `RANIUM_ADVISORY_URL` | OSV.dev's public export | Where CVE matching downloads advisories from. Nothing is downloaded until you turn it on |
 | `--secure-cookies` | `RANIUM_SECURE_COOKIES=1` | | set behind a TLS proxy |
+| `--trusted-proxies` | `RANIUM_TRUSTED_PROXIES` | | addresses or CIDR ranges of your reverse proxies, such as `127.0.0.1,::1` |
 | `--checkin-interval` | | `30s` | metrics interval pushed to agents |
 | `--metric-retention` | | `168h` | metric history kept |
 
@@ -255,13 +256,15 @@ Anything not covered is shown as *not covered*, never as having no vulnerabiliti
 ## Security notes
 
 - **Use HTTPS in production.** Pass `--tls-cert/--tls-key` or put the server behind a TLS-terminating proxy and set `--public-url https://…` and `--secure-cookies`. Over plain HTTP, agent tokens and console sessions travel in the clear.
+- **Behind a proxy, also set `--trusted-proxies`.** Failed logins are limited per client address, taken from `X-Forwarded-For` if the request comes from a trusted proxy. Without it all clients share the proxy's address, so anyone's failed logins block yours. The proxy must add to or set that header: Caddy does by default, nginx needs `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`.
 - Agents enroll with a shared token (rotatable in Settings) and then get a per-endpoint credential. Only its SHA-256 hash is stored on the server.
 - The agent runs as root/SYSTEM but only executes a fixed set of job types: scan, patch, reboot and the built-in sensors. **There is no arbitrary command execution.** Package names and patch rule patterns from the server are validated before being passed to the package manager.
 - The console can start a server update but not choose what is installed: the root helper always takes the latest release from the repository `install.sh` was run for, and reads nothing the server wrote.
 - Agents report the name, version, architecture, source package and publisher of installed software. It is stored in the server's database until the endpoint is removed, and is never sent anywhere else.
 - CVE matching, once turned on, makes the server download files from `osv-vulnerabilities.storage.googleapis.com` (Google Cloud Storage) or your `--advisory-url`. Matching happens on the server and the software list is not sent, but the requests show which of the five supported distributions you run. The files are checked for size and integrity, and only text is taken from them.
 - Notifications send hostnames, mount points and action names to brrr. The webhook secret is stored unencrypted in the server's database, and the console never shows it again after it is saved.
-- Console: bcrypt password, HttpOnly SameSite=Strict session cookie, a CSRF header on state-changing requests, login rate limiting, and a strict CSP.
+- Console: bcrypt password, HttpOnly SameSite=Strict session cookie, a CSRF header on state-changing requests, login rate limiting, and a strict CSP. Changing the password signs out all other sessions.
+- Stopping the agent, or removing its endpoint in the console, lets a running installation finish. On Linux the agent adds a service override for that, which allows 30 minutes (`ranium-agent.service.d` for systemd, `/etc/conf.d/ranium-agent` for OpenRC).
 
 ## Notes per platform
 
