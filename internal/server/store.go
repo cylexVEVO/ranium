@@ -82,7 +82,10 @@ CREATE TABLE IF NOT EXISTS schedules (
 CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, expires_at INTEGER NOT NULL);
 `
 
-type Store struct{ db *sql.DB }
+type Store struct {
+	db *sql.DB
+	sw softwareIndex // software.go
+}
 
 func OpenStore(path string) (*Store, error) {
 	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)")
@@ -90,7 +93,7 @@ func OpenStore(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1) // SQLite: serialize writers, avoids SQLITE_BUSY
-	if _, err := db.Exec(schema); err != nil {
+	if _, err := db.Exec(schema + softwareSchema); err != nil {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 	for _, c := range []struct{ table, col, def string }{
@@ -109,7 +112,11 @@ func OpenStore(path string) (*Store, error) {
 			return nil, fmt.Errorf("migrate: %w", err)
 		}
 	}
-	return &Store{db: db}, nil
+	s := &Store{db: db}
+	if err := s.loadSoftware(); err != nil {
+		return nil, fmt.Errorf("load software inventory: %w", err)
+	}
+	return s, nil
 }
 
 // addColumn adds a column to an existing table if it is missing (databases
@@ -328,17 +335,23 @@ func (s *Store) SetTags(id string, tags []string) error {
 }
 
 func (s *Store) DeleteEndpoint(id string) error {
+	s.sw.mu.Lock() // before the connection, as in SaveSoftware
+	defer s.sw.mu.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for _, q := range []string{`DELETE FROM endpoints WHERE id=?`, `DELETE FROM metrics WHERE endpoint_id=?`, `DELETE FROM jobs WHERE endpoint_id=?`} {
+	for _, q := range []string{`DELETE FROM endpoints WHERE id=?`, `DELETE FROM metrics WHERE endpoint_id=?`, `DELETE FROM jobs WHERE endpoint_id=?`, `DELETE FROM software_hosts WHERE endpoint_id=?`} {
 		if _, err := tx.Exec(q, id); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.sw.forget(id)
+	return nil
 }
 
 type MetricPoint struct {
@@ -676,5 +689,5 @@ func (s *Store) Housekeep(metricRetention time.Duration) error {
 			return err
 		}
 	}
-	return nil
+	return s.pruneSoftware()
 }

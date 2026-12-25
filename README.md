@@ -11,6 +11,9 @@ Endpoint monitoring and patch management, in the spirit of Tanium: a central ser
 - **Live monitoring:** CPU, memory, swap, load, disks, network throughput, process count and uptime, every 30 s, with history charts for 1h/6h/24h/7d.
 - **Live processes:** a `top`-style view per endpoint, refreshed every 2 s, with CPU, memory and disk read/write per process. Sort by any column and filter by name, user or command. It streams only while you have it open: it stops when you press Stop, leave the page or hide the tab, and the server ends it 30 s after the console stops asking.
 - **Inventory:** OS, kernel, CPU, memory, IPs and agent version, plus tags for grouping.
+- **Software inventory:** what is installed where, including on endpoints that are offline. The Software page lists every package and program with its versions and endpoint counts. Search by name and version, such as `openssl 3.0`, and open a result to see the endpoints. Each endpoint's page has its own list and says when it was collected.
+  - Covers dpkg, rpm and apk packages, and Windows programs installed for all users.
+  - Agents collect the list on start, every hour and after patching, and send it only when it has changed or the server doesn't have it.
 - **Interact (questions):** ask every endpoint, or a filtered set, a question and get grouped answers in about a second. Examples: installed version of a package, matching packages, service status, listening ports, top processes, logged-in users, file exists, file SHA-256, reboot pending, uptime.
 - **Patching:**
   - Each agent scans for updates on start, every 4 h, and on demand.
@@ -154,6 +157,7 @@ Copy a webhook from the [brrr](https://brrr.now) app, paste it under **Settings 
 - Agents enroll with a shared token (rotatable in Settings) and then get a per-endpoint credential. Only its SHA-256 hash is stored on the server.
 - The agent runs as root/SYSTEM but only executes a fixed set of job types: scan, patch, reboot and the built-in sensors. **There is no arbitrary command execution.** Package names from the server are validated before being passed to the package manager.
 - The console can start a server update but not choose what is installed: the root helper always takes the latest release from the repository `install.sh` was run for, and reads nothing the server wrote.
+- Agents report the name, version, architecture, source package and publisher of installed software. It is stored in the server's database until the endpoint is removed, and is never sent anywhere else.
 - Notifications send hostnames, mount points and action names to brrr. The webhook secret is stored unencrypted in the server's database, and the console never shows it again after it is saved.
 - Console: bcrypt password, HttpOnly SameSite=Strict session cookie, a CSRF header on state-changing requests, login rate limiting, and a strict CSP.
 
@@ -163,6 +167,8 @@ Copy a webhook from the [brrr](https://brrr.now) app, paste it under **Settings 
 - **dnf:** severity comes from `updateinfo` advisories. Security mode uses `dnf upgrade --security`. Reboot detection uses `dnf needs-restarting -r`, falling back to a kernel comparison.
 - **apk:** Alpine publishes no security metadata, so security-only deployments skip Alpine endpoints. Use *all* or *selected*. Reboot detection compares the running kernel with the installed `linux-<flavor>` package.
 - **Windows:** updates come from Windows Update / WSUS as configured on the machine. Severity is the MSRC rating. The security flag covers *Security Updates* and *Critical Updates*.
+
+**Software inventory** uses `dpkg-query`, `rpm` or `apk list`. On Windows it reads the machine-wide uninstall keys in the registry (64-bit and 32-bit), not `Win32_Product`, which can trigger repairs. Programs installed for a single Windows user, Store apps, snaps, flatpaks, containers and language packages such as pip or npm are not listed.
 
 ## Development
 

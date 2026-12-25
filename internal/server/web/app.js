@@ -1,5 +1,6 @@
 // Ranium console — dependency-free SPA.
 import { lineChart } from './chart.js';
+import { softwareViews } from './software.js';
 
 // ---------------------------------------------------------------- utilities
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -582,6 +583,7 @@ function tagsModal(endpoints, onDone) {
 
 // ---------------------------------------------------------------- router
 let current = null; // { cleanup }
+const { viewSoftware, viewSoftwareDetail, mountEndpointSoftware } = softwareViews({ $, esc, get, ago, fmtTime, plural: (...a) => plural(...a), onlinePill, poller, toast });
 const routes = [
   [/^\/?$/, 'dashboard', viewDashboard],
   [/^\/endpoints\/?$/, 'endpoints', viewEndpoints],
@@ -589,6 +591,8 @@ const routes = [
   [/^\/interact\/?$/, 'interact', viewInteract],
   [/^\/interact\/(\d+)$/, 'interact', viewInteract],
   [/^\/patches\/?$/, 'patches', viewPatches],
+  [/^\/software\/?$/, 'software', viewSoftware],
+  [/^\/software\/([^/]+)\/([^/]+)$/, 'software', viewSoftwareDetail],
   [/^\/schedules\/?$/, 'schedules', viewSchedules],
   [/^\/actions\/?$/, 'actions', viewActions],
   [/^\/actions\/(\d+)$/, 'actions', viewAction],
@@ -889,7 +893,7 @@ function viewEndpoint(el, id) {
   let range = 3600;
   const st = { ep: null, selected: new Set(), updFilter: '' };
   el.innerHTML = '<div class="band"><h1>&nbsp;</h1></div>';
-  let mounted = false, closeMenu = () => {};
+  let mounted = false, closeMenu = () => {}, closeSoftware = () => {};
 
   const mount = () => {
     el.innerHTML = `
@@ -932,9 +936,11 @@ function viewEndpoint(el, id) {
         <div id="upd-err"></div>
         <div class="table-wrap"><table><thead><tr><th class="check"><input type="checkbox" id="upd-all" aria-label="Select all updates"></th><th>Update</th><th class="hide-sm">Installed</th><th>Available</th><th>Severity</th><th class="hide-sm">Source</th></tr></thead><tbody id="upd-body"></tbody></table></div></div>
       <div class="panel"><h2>Recent jobs</h2><div class="table-wrap"><table><thead><tr><th>Action</th><th>Status</th><th>Started</th><th class="hide-sm">Duration</th><th></th></tr></thead><tbody id="ep-jobs"></tbody></table></div></div>
+      <div class="panel" id="ep-software"></div>
       </div>`;
     mounted = true;
     closeMenu = initMenu($('#ep-menu'));
+    closeSoftware = mountEndpointSoftware($('#ep-software'), id);
     renderProcs();
     $('#proc-toggle').addEventListener('click', () => (live.on ? liveStop() : liveStart()));
     $('#proc-q').addEventListener('input', (e) => { live.q = e.target.value.toLowerCase(); renderProcs(); });
@@ -1139,7 +1145,7 @@ function viewEndpoint(el, id) {
 
   const s1 = poller(load, 5000);
   const s2 = poller(loadCharts, 30000);
-  return () => { s1(); s2(); liveStop(); closeMenu(); document.removeEventListener('visibilitychange', onVisibility); };
+  return () => { s1(); s2(); liveStop(); closeMenu(); closeSoftware(); document.removeEventListener('visibilitychange', onVisibility); };
 }
 
 // ---------------------------------------------------------------- interact

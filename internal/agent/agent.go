@@ -40,6 +40,8 @@ type Agent struct {
 
 	liveMu sync.Mutex
 	live   bool // a process stream is running
+
+	software softwareState
 }
 
 func New(cfg *Config) *Agent {
@@ -83,10 +85,11 @@ func (a *Agent) Run(ctx context.Context) error {
 func (a *Agent) session(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	errc := make(chan error, 3)
+	errc := make(chan error, 4)
 	go func() { errc <- a.checkinLoop(ctx) }()
 	go func() { errc <- a.pollLoop(ctx) }()
 	go func() { errc <- a.scanLoop(ctx) }()
+	go func() { errc <- a.softwareLoop(ctx) }()
 	select {
 	case err := <-errc:
 		return err
@@ -119,7 +122,7 @@ func (a *Agent) checkinLoop(ctx context.Context) error {
 	for {
 		var resp proto.CheckinResponse
 		err := a.do(ctx, "POST", "/api/agent/checkin", proto.CheckinRequest{
-			Info: a.col.info(ctx), Metrics: a.col.metrics(ctx),
+			Info: a.col.info(ctx), Metrics: a.col.metrics(ctx), Software: a.software.status(),
 		}, &resp)
 		if errors.Is(err, errUnauthorized) {
 			return err
@@ -130,6 +133,9 @@ func (a *Agent) checkinLoop(ctx context.Context) error {
 			a.mu.Lock()
 			a.interval = time.Duration(resp.CheckinInterval) * time.Second
 			a.mu.Unlock()
+		}
+		if err == nil && resp.WantSoftware {
+			a.sendSoftware(ctx)
 		}
 		a.mu.Lock()
 		d := a.interval
@@ -292,6 +298,7 @@ func (a *Agent) execJob(ctx context.Context, j proto.Job, out io.Writer) (result
 		cancel()
 		fmt.Fprintln(out, "\nRescanning...")
 		_ = a.scanAndReport(ctx, io.Discard)
+		a.collectSoftware(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
