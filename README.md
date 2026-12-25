@@ -4,7 +4,7 @@
 
 Endpoint monitoring and patch management, in the spirit of Tanium: a central server with a web console, and a small agent on every machine that reports live stats, answers questions across the fleet in seconds, and installs updates on demand.
 
-**Supported endpoints:** Windows (Windows Update), Debian/Ubuntu (apt), Fedora/RHEL/Rocky/Alma (dnf4 and dnf5), Alpine (apk).
+**Supported endpoints:** Windows (Windows Update), Debian/Ubuntu (apt), Fedora/RHEL/Rocky/Alma (dnf4 and dnf5), Alpine (apk). MikroTik routers, UniFi access points and switches, and other devices with SNMP are monitored through an agent near them. See [Network devices](#network-devices).
 
 ## Features
 
@@ -43,6 +43,7 @@ Endpoint monitoring and patch management, in the spirit of Tanium: a central ser
   - Endpoints still working on an earlier deployment of the same kind are left out. Patching and agent updates never run at the same time on one endpoint, and an agent update also waits for the health check of a patch rollout.
 - **Actions:** every deployment, scan and reboot is tracked per endpoint, with live streaming output, status, cancel, and expiry for endpoints that stay offline.
 - **Notifications:** push alerts to your iPhone, iPad or Mac through [brrr](https://brrr.now) when an endpoint goes offline, an action fails, a scan finds new security updates, a disk fills up, or CPU or memory usage stays high. See [Notifications](#notifications).
+- **Network devices:** routers, access points and switches show up as endpoints, with a traffic chart per interface. RouterOS can be updated and restarted from the console. See [Network devices](#network-devices).
 - **Fast dispatch:** agents long-poll the server, so jobs start within a second without opening any inbound port on the endpoint.
 
 ## Architecture
@@ -57,6 +58,7 @@ Endpoint monitoring and patch management, in the spirit of Tanium: a central ser
 
 - `cmd/ranium-server`: one binary. The console is embedded, and storage is SQLite with no CGO.
 - `cmd/ranium-agent`: a static binary with no runtime dependencies. It installs itself as a systemd unit, an OpenRC service on Alpine, or a Windows Service.
+- `internal/agent/devices`: polls devices that can't run an agent, over the RouterOS REST API, the UniFi Network API or SNMP.
 - `internal/agent/pkgmgr`: the `apt`, `dnf`, `apk` and `windows` backends. Windows drives the Windows Update Agent COM API through PowerShell, so it needs no extra modules.
 
 ## Install the server
@@ -283,6 +285,36 @@ Agents check their endpoint's configuration shortly after they start, every hour
 - **Limits:** the firewall check only sees the endpoint's own firewall and looks for rules that drop incoming connections by default. The checks for listening services can't tell whether a password is set. SSH `Match` blocks are checked one at a time, not in combination. Kernel settings, SELinux, AppArmor and Secure Boot are skipped in containers, which share them with the host.
 - Agents from before this feature need updating first.
 
+## Network devices
+
+Routers, access points and switches can't run the agent. An agent on an always-on machine that can reach them polls them instead, and the server never connects to them itself. Add one with **Add network device** on the Endpoints page, or under **Settings → Network devices**. No extra agent is needed, but it has to be up to date.
+
+| | MikroTik (RouterOS 7) | UniFi | Any device with SNMP |
+|---|---|---|---|
+| Connects to | the router, over HTTPS | the UniFi console or controller, over HTTPS; one connection adds all its devices | the device, over SNMP v2c or v3 |
+| CPU, memory, traffic, uptime | yes | yes | if the device provides them |
+| Traffic per interface | yes | no | yes |
+| Clients and radios | no | yes | clients, on UniFi access points |
+| Update check | yes | only that there is an update | no |
+| Install updates | yes, with RouterBOOT firmware | no, use the UniFi application | no |
+| Restart | yes | yes | no |
+
+- **MikroTik:** turn on the `www-ssl` service, which needs a certificate, and create a user for Ranium. Its group needs the policies `read,api,rest-api` for monitoring, also `write,policy` to check for updates, and also `reboot` to install them or restart. For example:
+
+  ```
+  /user group add name=ranium policy=read,write,policy,reboot,api,rest-api
+  /user add name=ranium group=ranium password=...
+  ```
+
+- **UniFi:** needs UniFi Network 9 or later. Create an API key in UniFi Network under Settings → Control Plane → Integrations. An access point without a controller can be added with SNMP.
+- **Updates and restarts** are off until you allow them for the connection. Without that, Ranium only reads.
+  - Updating RouterOS always restarts the router and cuts off what is behind it. So routers are only updated or restarted when you select them or target MikroTik endpoints, not by an action for all endpoints or a tag. They are also left out when a deployment never reboots.
+  - The job waits until the router is back and checks the version it runs. It fails if that takes over 15 minutes.
+  - If the router's update channel only offers an older version than the installed one, that isn't shown as an update.
+  - Patch rules, schedules and waves apply to routers too. RouterOS updates carry no security flag, so *security only* never installs them.
+- **Alerts:** a device counts as offline once the agent has had no answer from it for the set time. If the agent itself goes offline, you get one alert for it and none for the devices behind it.
+- **Limits:** hardening checks, software lists and CVE matching don't cover network devices. At most 128 interfaces are kept per device.
+
 ## Security notes
 
 - **Use HTTPS in production.** Pass `--tls-cert/--tls-key` or put the server behind a TLS-terminating proxy and set `--public-url https://…` and `--secure-cookies`. Over plain HTTP, agent tokens and console sessions travel in the clear.
@@ -293,6 +325,8 @@ Agents check their endpoint's configuration shortly after they start, every hour
 - Hardening results contain account names, file paths, repository addresses (without passwords) and listening services, but never a password or hash. They are stored in the server's database until the endpoint is removed, and show where an endpoint is weak: protect the console and backups of the database accordingly.
 - CVE matching, once turned on, makes the server download files from `osv-vulnerabilities.storage.googleapis.com` (Google Cloud Storage) or your `--advisory-url`. Matching happens on the server and the software list is not sent, but the requests show which of the five supported distributions you run. The files are checked for size and integrity, and only text is taken from them.
 - Notifications send hostnames, mount points and action names to brrr. The webhook secret is stored unencrypted in the server's database, and the console never shows it again after it is saved.
+- Credentials of network devices are encrypted for the chosen agent when you save them. The server keeps only the encrypted form, and the agent refuses to use it for another address. The key is in the agent's config file, so protect that machine. If the agent is reinstalled, enter the credentials again.
+- A self-signed certificate of a router or controller is accepted on the first connection. If it changes later, the agent stops connecting until you enter the credentials again. SNMP v2c isn't encrypted; prefer v3.
 - Console: bcrypt password, HttpOnly SameSite=Strict session cookie, a CSRF header on state-changing requests, login rate limiting, and a strict CSP.
 
 ## Notes per platform

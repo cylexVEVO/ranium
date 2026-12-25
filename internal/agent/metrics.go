@@ -21,6 +21,7 @@ import (
 
 type collector struct {
 	pkgName  string
+	relayKey string
 	lastNet  time.Time
 	lastRx   uint64
 	lastTx   uint64
@@ -35,6 +36,7 @@ func (c *collector) info(ctx context.Context) proto.SystemInfo {
 	}
 	si := proto.SystemInfo{
 		OS: runtime.GOOS, Arch: runtime.GOARCH, PkgManager: c.pkgName, PatchPolicy: proto.PatchPolicyVersion, Hardening: proto.HardeningVersion, AgentVersion: Version, AgentSHA256: SelfSHA256(),
+		Relay: proto.RelayVersion, RelayKey: c.relayKey,
 	}
 	if h, err := host.InfoWithContext(ctx); err == nil {
 		si.Hostname = h.Hostname

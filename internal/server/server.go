@@ -147,6 +147,9 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/agent/poll", s.agentAuth(s.agentPoll))
 	m.HandleFunc("POST /api/agent/jobs/{id}/progress", s.agentAuth(s.agentJobProgress))
 	m.HandleFunc("POST /api/agent/jobs/{id}/result", s.agentAuth(s.agentJobResult))
+	m.HandleFunc("GET /api/agent/relay/poll", s.agentAuth(s.relayPoll))
+	m.HandleFunc("POST /api/agent/relay/enroll", s.agentAuth(s.relayEnroll))
+	m.HandleFunc("POST /api/agent/relay/status", s.agentAuth(s.relayStatus))
 	m.HandleFunc("POST /api/agent/processes", s.agentAuth(s.agentProcesses))
 
 	// Agent distribution (public: binaries and scripts contain no secrets).
@@ -166,6 +169,11 @@ func (s *Server) routes() {
 	m.HandleFunc("PATCH /api/endpoints/{id}", s.ui(s.patchEndpoint))
 	m.HandleFunc("DELETE /api/endpoints/{id}", s.ui(s.deleteEndpoint))
 	m.HandleFunc("GET /api/endpoints/{id}/metrics", s.ui(s.endpointMetrics))
+	m.HandleFunc("GET /api/endpoints/{id}/interface-metrics", s.ui(s.interfaceMetrics))
+	m.HandleFunc("GET /api/connections", s.ui(s.listConnections))
+	m.HandleFunc("POST /api/connections", s.ui(s.saveConnection))
+	m.HandleFunc("PUT /api/connections/{id}", s.ui(s.saveConnection))
+	m.HandleFunc("DELETE /api/connections/{id}", s.ui(s.removeConnection))
 	m.HandleFunc("GET /api/endpoints/{id}/jobs", s.ui(s.endpointJobs))
 	m.HandleFunc("GET /api/endpoints/{id}/processes", s.ui(s.getProcesses))
 	m.HandleFunc("POST /api/endpoints/{id}/processes", s.ui(s.startProcesses))

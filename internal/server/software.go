@@ -626,6 +626,9 @@ func (s *Server) softwareRefs() (map[string]softwareRef, error) {
 	}
 	refs := make(map[string]softwareRef, len(eps))
 	for _, e := range eps {
+		if e.isDevice() {
+			continue // devices have no software inventory
+		}
 		refs[e.ID] = softwareRef{ID: e.ID, Hostname: e.Hostname, Online: e.Online}
 	}
 	return refs, nil

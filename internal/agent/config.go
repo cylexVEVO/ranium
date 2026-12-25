@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+
+	"ranium/internal/proto"
 )
 
 // Version is set at build time with -ldflags "-X ranium/internal/agent.Version=...".
@@ -22,7 +24,19 @@ type Config struct {
 	// ScanIntervalMinutes controls how often available updates are re-scanned.
 	ScanIntervalMinutes int `json:"scan_interval_minutes,omitempty"`
 
+	// The key pair that credentials of devices are sealed to (relay.go).
+	RelayPublic  string `json:"relay_public,omitempty"`
+	RelayPrivate string `json:"relay_private,omitempty"`
+
 	path string
+}
+
+// newRelayKey makes and saves the relay's key pair.
+func (c *Config) newRelayKey() (err error) {
+	if c.RelayPublic, c.RelayPrivate, err = proto.NewRelayKey(); err != nil || c.path == "" {
+		return err
+	}
+	return c.Save()
 }
 
 func DefaultConfigPath() string {

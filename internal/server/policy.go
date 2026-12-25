@@ -90,7 +90,7 @@ func (r *RuleSpec) validate() error {
 	if r.OS != "" && r.Tag != "" {
 		return reqError("pick either an operating system or a tag")
 	}
-	if r.OS != "" && r.OS != "linux" && r.OS != "windows" {
+	if r.OS != "" && r.OS != "linux" && r.OS != "windows" && r.OS != proto.ConnRouterOS {
 		return reqError("unknown operating system")
 	}
 	if r.Tag != "" && !tagRe.MatchString(r.Tag) {
@@ -235,6 +235,11 @@ type LeftOut struct {
 	Updates []*LeftOutUpdate `json:"updates"`
 	// Endpoints whose agent is too old to enforce the rules covering them.
 	OldAgents []epRef `json:"old_agents"`
+	// Routers and other devices that a deployment to many endpoints leaves out,
+	// for another reason than patch rules.
+	Devices []epRef `json:"devices,omitempty"`
+	// Whether Devices were left out because updating them needs a restart.
+	NoReboot bool `json:"no_reboot,omitempty"`
 }
 
 type LeftOutUpdate struct {
@@ -245,7 +250,9 @@ type LeftOutUpdate struct {
 	Endpoints []epRef `json:"endpoints"`
 }
 
-func (l *LeftOut) empty() bool { return l == nil || len(l.Updates)+len(l.OldAgents) == 0 }
+func (l *LeftOut) empty() bool {
+	return l == nil || len(l.Updates)+len(l.OldAgents)+len(l.Devices) == 0
+}
 
 func (l *LeftOut) add(e *Endpoint, u proto.Update, d *Decision) {
 	ref := epRef{ID: e.ID, Hostname: e.Hostname}
@@ -301,6 +308,11 @@ func (l *LeftOut) String() string {
 	}
 	if n := len(l.OldAgents); n > 0 {
 		parts = append(parts, fmt.Sprintf("%d endpoint(s) run an agent too old to enforce patch rules; update the agent first", n))
+	}
+	if n := len(l.Devices); n > 0 && l.NoReboot {
+		parts = append(parts, fmt.Sprintf("%d device(s) always restart when they are updated, which this deployment doesn't allow", n))
+	} else if n > 0 {
+		parts = append(parts, fmt.Sprintf("%d device(s) are only updated when they are selected themselves", n))
 	}
 	return strings.Join(parts, "; ")
 }
@@ -712,7 +724,7 @@ func (s *Server) listRules(w http.ResponseWriter, r *http.Request) {
 	}
 	old := []epRef{}
 	for _, e := range eps {
-		if e.Info.PkgManager != "windows" && e.Info.PatchPolicy < proto.PatchPolicyVersion && pol.covers(e) {
+		if e.supports(proto.JobPatch) && e.Info.PkgManager != "windows" && e.Info.PatchPolicy < proto.PatchPolicyVersion && pol.covers(e) {
 			old = append(old, epRef{ID: e.ID, Hostname: e.Hostname})
 		}
 	}
