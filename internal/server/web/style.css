@@ -229,6 +229,8 @@ tbody tr:has(.empty):hover td { background: none; }
 
 /* pills & badges */
 .pill { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; white-space: nowrap; }
+.alerts-off { gap: 4px; }
+.alerts-off .i { width: 14px; height: 14px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid var(--neutral); flex: none; }
 .dot.good { background: var(--done); border-color: var(--done); }
 .badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: var(--radius); font-size: 13px; font-weight: 500; line-height: 18px; white-space: nowrap; background: var(--surface-3); color: var(--text-2); }
@@ -409,6 +411,9 @@ pre.output { margin: 0; background: #101010; color: #dedede; border: 1px solid v
   .mast-foot span { display: none; }
   .strip-row { grid-template-columns: 90px minmax(0, 1fr) 150px; gap: 0 18px; }
 }
+@media (max-width: 940px) {
+  .selbar { left: 12px; right: 12px; bottom: 12px; transform: none; overflow-x: auto; }
+}
 @media (max-width: 920px) {
   .mast { gap: 24px; }
   .nav-list { gap: 17px; }
@@ -452,7 +457,6 @@ pre.output { margin: 0; background: #101010; color: #dedede; border: 1px solid v
   .section { grid-template-columns: minmax(0, 1fr); }
   .question select, .question .q-arg { flex: 1 1 70%; font-size: 18px; }
   .question .btn { width: 100%; }
-  .selbar { left: 12px; right: 12px; bottom: 12px; transform: none; overflow-x: auto; }
   .hide-sm { display: none; }
   th, td { padding-left: 8px; padding-right: 8px; }
 }

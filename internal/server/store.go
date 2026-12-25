@@ -125,6 +125,8 @@ func OpenStore(path string) (*Store, error) {
 		{"actions", "notified", `INTEGER NOT NULL DEFAULT 1`},
 		{"actions", "notified_failures", `INTEGER NOT NULL DEFAULT 0`},
 		{"endpoints", "alerts", `TEXT NOT NULL DEFAULT ''`},
+		{"endpoints", "notify_offline", `INTEGER NOT NULL DEFAULT 1`},
+		{"endpoints", "notify_offline_changed", `INTEGER NOT NULL DEFAULT 0`},
 		// The scan before a scheduled patch run (schedule.go).
 		{"schedules", "scan_for", `INTEGER NOT NULL DEFAULT 0`},
 		{"schedules", "scan_at", `INTEGER NOT NULL DEFAULT 0`},
@@ -308,16 +310,19 @@ type Endpoint struct {
 	LastSeen       int64            `json:"last_seen"`
 	Online         bool             `json:"online"`
 	AgentUpdate    bool             `json:"agent_update_available"` // set by the server, not stored
+	NotifyOffline  bool             `json:"notify_offline"`         // whether going offline sends a notification
 	// What patch rules say about Updates, by ID. Set by the server, not stored.
 	UpdatePolicy map[string]*Decision `json:"update_policy,omitempty"`
+
+	notifyOfflineChanged int64 // when NotifyOffline last changed
 }
 
-const endpointCols = `id, hostname, info, metrics, tags, update_count, security_count, reboot_required, scanned_at, scan_error, first_seen, last_seen`
+const endpointCols = `id, hostname, info, metrics, tags, update_count, security_count, reboot_required, scanned_at, scan_error, first_seen, last_seen, notify_offline, notify_offline_changed`
 
 func scanEndpoint(sc interface{ Scan(...any) error }, withUpdates bool, onlineAfter int64) (*Endpoint, error) {
 	var e Endpoint
 	var info, metrics, tags, updates string
-	dest := []any{&e.ID, &e.Hostname, &info, &metrics, &tags, &e.UpdateCount, &e.SecurityCount, &e.RebootRequired, &e.ScannedAt, &e.ScanError, &e.FirstSeen, &e.LastSeen}
+	dest := []any{&e.ID, &e.Hostname, &info, &metrics, &tags, &e.UpdateCount, &e.SecurityCount, &e.RebootRequired, &e.ScannedAt, &e.ScanError, &e.FirstSeen, &e.LastSeen, &e.NotifyOffline, &e.notifyOfflineChanged}
 	if withUpdates {
 		dest = append(dest, &updates)
 	}
@@ -368,6 +373,27 @@ func (s *Store) SetTags(id string, tags []string) error {
 		return sql.ErrNoRows
 	}
 	return err
+}
+
+// SetNotifyOffline turns offline notifications on or off for all the given
+// endpoints, or for none of them if one doesn't exist.
+func (s *Store) SetNotifyOffline(ids []string, on bool, at time.Time) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, id := range ids {
+		res, err := tx.Exec(`UPDATE endpoints SET notify_offline=?, notify_offline_changed=CASE WHEN notify_offline<>? THEN ? ELSE notify_offline_changed END WHERE id=?`,
+			on, on, at.Unix(), id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return sql.ErrNoRows
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) DeleteEndpoint(id string) error {

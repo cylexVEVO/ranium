@@ -211,36 +211,80 @@ func (s *Server) getEndpoint(w http.ResponseWriter, r *http.Request) {
 
 var tagRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,39}$`)
 
+// patchEndpoint changes only the fields present in the request.
 func (s *Server) patchEndpoint(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Tags []string `json:"tags"`
+		Tags          *[]string `json:"tags"`
+		NotifyOffline *bool     `json:"notify_offline"`
 	}
 	if !readJSON(w, r, &req) {
 		return
 	}
-	seen := map[string]bool{}
-	tags := []string{}
-	for _, t := range req.Tags {
-		t = strings.TrimSpace(t)
-		if t == "" || seen[t] {
-			continue
-		}
-		if !tagRe.MatchString(t) {
-			httpError(w, http.StatusBadRequest, fmt.Sprintf("invalid tag %q (letters, digits, _ . : - ; max 40)", t))
-			return
-		}
-		seen[t] = true
-		tags = append(tags, t)
+	if req.Tags == nil && req.NotifyOffline == nil {
+		httpError(w, http.StatusBadRequest, "nothing to change")
+		return
 	}
-	sort.Strings(tags)
-	if err := s.st.SetTags(r.PathValue("id"), tags); errors.Is(err, sql.ErrNoRows) {
+	id, out := r.PathValue("id"), map[string]any{}
+	var err error
+	if req.Tags != nil {
+		seen := map[string]bool{}
+		tags := []string{}
+		for _, t := range *req.Tags {
+			t = strings.TrimSpace(t)
+			if t == "" || seen[t] {
+				continue
+			}
+			if !tagRe.MatchString(t) {
+				httpError(w, http.StatusBadRequest, fmt.Sprintf("invalid tag %q (letters, digits, _ . : - ; max 40)", t))
+				return
+			}
+			seen[t] = true
+			tags = append(tags, t)
+		}
+		sort.Strings(tags)
+		out["tags"] = tags
+		err = s.st.SetTags(id, tags)
+	}
+	if err == nil && req.NotifyOffline != nil {
+		out["notify_offline"] = *req.NotifyOffline
+		err = s.st.SetNotifyOffline([]string{id}, *req.NotifyOffline, time.Now())
+	}
+	if errors.Is(err, sql.ErrNoRows) {
 		httpError(w, http.StatusNotFound, "endpoint not found")
 		return
 	} else if err != nil {
 		serverError(w, err)
 		return
 	}
-	writeJSON(w, map[string]any{"tags": tags})
+	writeJSON(w, out)
+}
+
+// patchEndpoints changes several endpoints at once: all of them, or none if
+// the request is wrong about one.
+func (s *Server) patchEndpoints(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		EndpointIDs   []string `json:"endpoint_ids"`
+		NotifyOffline *bool    `json:"notify_offline"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if len(req.EndpointIDs) == 0 {
+		httpError(w, http.StatusBadRequest, "select at least one endpoint")
+		return
+	}
+	if req.NotifyOffline == nil {
+		httpError(w, http.StatusBadRequest, "nothing to change")
+		return
+	}
+	if err := s.st.SetNotifyOffline(req.EndpointIDs, *req.NotifyOffline, time.Now()); errors.Is(err, sql.ErrNoRows) {
+		httpError(w, http.StatusNotFound, "one of these endpoints no longer exists; nothing was changed")
+		return
+	} else if err != nil {
+		serverError(w, err)
+		return
+	}
+	writeJSON(w, map[string]any{"notify_offline": *req.NotifyOffline})
 }
 
 func (s *Server) deleteEndpoint(w http.ResponseWriter, r *http.Request) {

@@ -160,6 +160,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/summary", s.ui(s.summary))
 	m.HandleFunc("GET /api/fleet/metrics", s.ui(s.fleetMetrics))
 	m.HandleFunc("GET /api/endpoints", s.ui(s.listEndpoints))
+	m.HandleFunc("PATCH /api/endpoints", s.ui(s.patchEndpoints))
 	m.HandleFunc("GET /api/endpoints/{id}", s.ui(s.getEndpoint))
 	m.HandleFunc("PATCH /api/endpoints/{id}", s.ui(s.patchEndpoint))
 	m.HandleFunc("DELETE /api/endpoints/{id}", s.ui(s.deleteEndpoint))

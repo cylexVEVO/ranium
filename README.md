@@ -190,6 +190,8 @@ Copy a webhook from the [brrr](https://brrr.now) app, paste it under **Settings 
 
 - Only changes are reported: connecting a webhook doesn't alert about endpoints that are already offline, disks that are already full or usage that is already high.
 - Changes seen at the same time are combined into one message per event.
+- Offline alerts can be turned off for machines that go offline all the time, such as laptops: use the menu on the endpoint's page, or select several under **Endpoints** and press *Offline alerts…*. Neither the offline nor the back online message is sent for them. Their other notifications are, and the console still shows them as offline.
+- Turning offline alerts off silences an outage that is already going on, including a message still waiting to be retried. Turning them on applies from the next time the endpoint goes offline: one that is offline at that moment isn't reported, and neither is its return.
 - After the server starts, offline alerts wait for the offline time, so its own downtime doesn't raise any.
 - Tapping a notification opens the console if `--public-url` is set.
 - The server needs outbound HTTPS to `api.brrr.now`. Failed deliveries are retried for about 20 minutes.
