@@ -1,5 +1,6 @@
 // Ranium console — dependency-free SPA.
 import { lineChart } from './chart.js';
+import { endpointExpander } from './expand.js';
 import { softwareViews } from './software.js';
 import { vulnViews } from './vulns.js';
 
@@ -734,8 +735,10 @@ function offlineAlertsModal(endpoints, onDone) {
 
 // ---------------------------------------------------------------- router
 let current = null; // { cleanup }
-const { tabs, viewCVEs, viewCVE, mountEndpointCVEs, mountAdvisorySettings } = vulnViews({ $, esc, get, api, post, ago, fmtTime, plural: (...a) => plural(...a), poller, toast, confirmModal });
-const { viewSoftware, viewSoftwareDetail, mountEndpointSoftware } = softwareViews({ tabs, $, esc, get, ago, fmtTime, plural: (...a) => plural(...a), onlinePill, poller, toast });
+// For the lists that open to show their endpoints.
+const expander = (...a) => endpointExpander({ $, esc, icon, plural }, ...a);
+const { tabs, viewCVEs, viewCVE, mountEndpointCVEs, mountAdvisorySettings } = vulnViews({ $, esc, get, api, post, ago, fmtTime, plural: (...a) => plural(...a), poller, toast, confirmModal, expander });
+const { viewSoftware, viewSoftwareDetail, mountEndpointSoftware } = softwareViews({ tabs, $, esc, get, ago, fmtTime, plural: (...a) => plural(...a), onlinePill, poller, toast, expander });
 const routes = [
   [/^\/?$/, 'dashboard', viewDashboard],
   [/^\/endpoints\/?$/, 'endpoints', viewEndpoints],
