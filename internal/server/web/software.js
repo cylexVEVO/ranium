@@ -1,6 +1,6 @@
 // Software inventory views. app.js passes in its helpers, so the two modules
 // don't import each other.
-export function softwareViews({ tabs, $, esc, get, ago, fmtTime, plural, onlinePill, poller, toast }) {
+export function softwareViews({ tabs, $, esc, get, ago, fmtTime, plural, onlinePill, poller, toast, expander }) {
   const KINDS = { deb: 'dpkg', rpm: 'rpm', apk: 'apk', windows: 'Windows' };
   const PAGE = 100;
   const search = { q: '', kind: '' }; // kept while moving between pages
@@ -32,8 +32,16 @@ export function softwareViews({ tabs, $, esc, get, ago, fmtTime, plural, onlineP
       <div class="toolbar"><input class="search" type="search" placeholder="Name and version, e.g. openssl 3.0" id="sw-q" value="${esc(search.q)}" aria-label="Search software">
         <select id="sw-kind" aria-label="Kind of software"><option value="">All kinds</option></select><span class="faint small" id="sw-n"></span></div>
       <div class="table-wrap"><table><thead><tr><th>Software</th><th class="hide-sm">Kind</th><th>Versions</th><th class="right">Endpoints</th></tr></thead><tbody id="sw-body"></tbody></table></div></div>`;
+    let last = null;
+    const keyOf = (s) => JSON.stringify([s.kind, s.name]);
+    const exp = expander(el, async (key) => {
+      const [kind, name] = JSON.parse(key);
+      const d = await get(`/api/software/detail?${new URLSearchParams({ kind, name })}`);
+      return d.versions.map((v) => ({ text: [v.version || 'Unknown version', v.arch].filter(Boolean).join(', '), endpoints: v.endpoints }));
+    }, () => draw(last));
     const draw = (r) => {
       if (!el.isConnected) return;
+      last = r;
       const silent = r.endpoints - r.reporting;
       $('#sw-sub').textContent = `Reported by ${r.reporting} of ${plural(r.endpoints, 'endpoint')}`;
       $('#sw-sub').title = silent > 0 ? 'The others run an older agent, or have not collected it yet' : '';
@@ -45,7 +53,7 @@ export function softwareViews({ tabs, $, esc, get, ago, fmtTime, plural, onlineP
         <td><a class="name" href="${detailHref(s.kind, s.name)}">${esc(s.name)}</a>${under(builtFrom(s), s.publisher)}</td>
         <td class="muted nowrap hide-sm">${esc(KINDS[s.kind] || s.kind)}</td>
         <td class="mono wrap">${s.versions.map((v) => esc(v.version || 'unknown')).join(', ')}${s.version_count > s.versions.length ? ` <span class="faint">+${s.version_count - s.versions.length}</span>` : ''}</td>
-        <td class="right num">${s.endpoints}</td></tr>`).join('') + moreRow(4, r.items.length, Math.min(r.total, 500))
+        <td class="right">${exp.button(keyOf(s), s.endpoints, s.name)}</td></tr>${exp.row(keyOf(s), 4)}`).join('') + moreRow(4, r.items.length, Math.min(r.total, 500))
         : `<tr><td colspan="4"><div class="empty">${r.reporting ? 'No software matches.' : '<strong>No software reported yet</strong>Agents send their list shortly after they start. Agents from before this feature need updating first.'}</div></td></tr>`;
     };
     const list = pagedList({ draw, fetch: (limit) => get(`/api/software?${new URLSearchParams({ ...search, limit })}`) });
@@ -54,7 +62,10 @@ export function softwareViews({ tabs, $, esc, get, ago, fmtTime, plural, onlineP
     $('#sw-q').addEventListener('input', (e) => { search.q = e.target.value; typed(); });
     $('#sw-kind').addEventListener('change', (e) => { search.kind = e.target.value; list.reset().catch(fail); });
     el.addEventListener('click', (e) => { if (e.target.closest('[data-more]')) list.more().catch(fail); });
-    const stop = poller(list.load, 30000);
+    const stop = poller(async () => {
+      await list.load();
+      if (last) await exp.refresh(last.items.map(keyOf));
+    }, 30000);
     return () => { stop(); typed.stop(); };
   }
 

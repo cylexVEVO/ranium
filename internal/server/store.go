@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -115,7 +116,7 @@ func OpenStore(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1) // SQLite: serialize writers, avoids SQLITE_BUSY
-	if _, err := db.Exec(schema + softwareSchema); err != nil {
+	if _, err := db.Exec(schema + connectionsSchema + softwareSchema + hardeningSchema); err != nil {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 	for _, c := range []struct{ table, col, def string }{
@@ -127,6 +128,7 @@ func OpenStore(path string) (*Store, error) {
 		{"endpoints", "alerts", `TEXT NOT NULL DEFAULT ''`},
 		{"endpoints", "notify_offline", `INTEGER NOT NULL DEFAULT 1`},
 		{"endpoints", "notify_offline_changed", `INTEGER NOT NULL DEFAULT 0`},
+		{"endpoints", "connection_id", `TEXT NOT NULL DEFAULT ''`}, // devices only (connections.go)
 		// The scan before a scheduled patch run (schedule.go).
 		{"schedules", "scan_for", `INTEGER NOT NULL DEFAULT 0`},
 		{"schedules", "scan_at", `INTEGER NOT NULL DEFAULT 0`},
@@ -285,9 +287,27 @@ func (s *Store) Checkin(id string, req proto.CheckinRequest) error {
 		req.Info.Hostname, mustJSON(req.Info), mustJSON(m), t, id); err != nil {
 		return err
 	}
-	_, err := s.db.Exec(`INSERT INTO metrics(endpoint_id,ts,cpu,mem,disk,load1,rx,tx) VALUES(?,?,?,?,?,?,?,?)`,
-		id, t, m.CPUPercent, m.MemPercent, m.MaxDiskPercent(), m.Load1, m.NetRxBps, m.NetTxBps)
-	return err
+	// Negative means that the device doesn't provide the value.
+	has := func(v float64, name string) float64 {
+		if slices.Contains(m.Lacks, name) {
+			return -1
+		}
+		return v
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT INTO metrics(endpoint_id,ts,cpu,mem,disk,load1,rx,tx) VALUES(?,?,?,?,?,?,?,?)`,
+		id, t, has(m.CPUPercent, proto.LacksCPU), has(m.MemPercent, proto.LacksMem), has(m.MaxDiskPercent(), proto.LacksDisks),
+		has(m.Load1, proto.LacksLoad), m.NetRxBps, m.NetTxBps); err != nil {
+		return err
+	}
+	if err := saveInterfaces(tx, id, t, m.Interfaces); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) SaveInventory(id string, r proto.InventoryReport) error {
@@ -331,15 +351,22 @@ type Endpoint struct {
 	// What patch rules say about Updates, by ID. Set by the server, not stored.
 	UpdatePolicy map[string]*Decision `json:"update_policy,omitempty"`
 
+	// Devices only: the connection, and the agent that monitors it.
+	ConnectionID string `json:"connection_id,omitempty"`
+	RelayID      string `json:"relay_id,omitempty"`
+	Relay        string `json:"relay,omitempty"` // hostname
+
 	notifyOfflineChanged int64 // when NotifyOffline last changed
 }
 
-const endpointCols = `id, hostname, info, metrics, tags, update_count, security_count, reboot_required, scanned_at, scan_error, first_seen, last_seen, notify_offline, notify_offline_changed`
+const endpointCols = `id, hostname, info, metrics, tags, update_count, security_count, reboot_required, scanned_at, scan_error, first_seen, last_seen, notify_offline, notify_offline_changed, connection_id,
+  coalesce((SELECT c.relay_id FROM connections c WHERE c.id=endpoints.connection_id),''),
+  coalesce((SELECT r.hostname FROM connections c JOIN endpoints r ON r.id=c.relay_id WHERE c.id=endpoints.connection_id),'')`
 
 func scanEndpoint(sc interface{ Scan(...any) error }, withUpdates bool, onlineAfter int64) (*Endpoint, error) {
 	var e Endpoint
 	var info, metrics, tags, updates string
-	dest := []any{&e.ID, &e.Hostname, &info, &metrics, &tags, &e.UpdateCount, &e.SecurityCount, &e.RebootRequired, &e.ScannedAt, &e.ScanError, &e.FirstSeen, &e.LastSeen, &e.NotifyOffline, &e.notifyOfflineChanged}
+	dest := []any{&e.ID, &e.Hostname, &info, &metrics, &tags, &e.UpdateCount, &e.SecurityCount, &e.RebootRequired, &e.ScannedAt, &e.ScanError, &e.FirstSeen, &e.LastSeen, &e.NotifyOffline, &e.notifyOfflineChanged, &e.ConnectionID, &e.RelayID, &e.Relay}
 	if withUpdates {
 		dest = append(dest, &updates)
 	}
@@ -421,7 +448,8 @@ func (s *Store) DeleteEndpoint(id string) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, q := range []string{`DELETE FROM endpoints WHERE id=?`, `DELETE FROM metrics WHERE endpoint_id=?`, `DELETE FROM jobs WHERE endpoint_id=?`, `DELETE FROM software_hosts WHERE endpoint_id=?`} {
+	for _, q := range []string{`DELETE FROM endpoints WHERE id=?`, `DELETE FROM metrics WHERE endpoint_id=?`, `DELETE FROM interface_metrics WHERE endpoint_id=?`, `DELETE FROM jobs WHERE endpoint_id=?`, `DELETE FROM software_hosts WHERE endpoint_id=?`,
+		`DELETE FROM hardening_reports WHERE endpoint_id=?`, `DELETE FROM hardening_accepted WHERE endpoint_id=?`} {
 		if _, err := tx.Exec(q, id); err != nil {
 			return err
 		}
@@ -445,7 +473,7 @@ type MetricPoint struct {
 
 // MetricHistory returns averaged buckets; an empty endpointID averages the fleet.
 func (s *Store) MetricHistory(endpointID string, since, bucket int64) ([]MetricPoint, error) {
-	q := `SELECT (ts/?)*? AS b, avg(cpu), avg(mem), avg(disk), avg(load1), avg(rx), avg(tx) FROM metrics WHERE ts>=?`
+	q := `SELECT (ts/?)*? AS b, avg(nullif(cpu,-1)), avg(nullif(mem,-1)), avg(nullif(disk,-1)), avg(nullif(load1,-1)), avg(rx), avg(tx) FROM metrics WHERE ts>=?`
 	args := []any{bucket, bucket, since}
 	if endpointID != "" {
 		q += ` AND endpoint_id=?`
@@ -453,7 +481,7 @@ func (s *Store) MetricHistory(endpointID string, since, bucket int64) ([]MetricP
 	} else {
 		// Fleet view: average per endpoint per bucket first so chatty agents don't dominate.
 		q = `SELECT b, avg(c), avg(m), avg(d), avg(l), sum(r), sum(t) FROM (
-		       SELECT (ts/?)*? AS b, endpoint_id, avg(cpu) c, avg(mem) m, avg(disk) d, avg(load1) l, avg(rx) r, avg(tx) t
+		       SELECT (ts/?)*? AS b, endpoint_id, avg(nullif(cpu,-1)) c, avg(nullif(mem,-1)) m, avg(nullif(disk,-1)) d, avg(nullif(load1,-1)) l, avg(rx) r, avg(tx) t
 		       FROM metrics WHERE ts>=? GROUP BY b, endpoint_id) GROUP BY b ORDER BY b`
 		rows, err := s.db.Query(q, args...)
 		return collectPoints(rows, err)
@@ -471,9 +499,11 @@ func collectPoints(rows *sql.Rows, err error) ([]MetricPoint, error) {
 	out := []MetricPoint{}
 	for rows.Next() {
 		var p MetricPoint
-		if err := rows.Scan(&p.TS, &p.CPU, &p.Mem, &p.Disk, &p.Load, &p.Rx, &p.Tx); err != nil {
+		var cpu, mem, disk, load sql.NullFloat64 // null where no endpoint provides it
+		if err := rows.Scan(&p.TS, &cpu, &mem, &disk, &load, &p.Rx, &p.Tx); err != nil {
 			return nil, err
 		}
+		p.CPU, p.Mem, p.Disk, p.Load = cpu.Float64, mem.Float64, disk.Float64, load.Float64
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -782,6 +812,7 @@ func (s *Store) Housekeep(metricRetention time.Duration) error {
 		{`UPDATE jobs SET status='failed', finished_at=?, output=output || char(10) || '[server] no result received; timed out' WHERE status='running' AND started_at<? AND action_id IN (SELECT id FROM actions WHERE kind='sensor')`, []any{t, t - 900}},
 		{`UPDATE jobs SET status='failed', finished_at=?, output=output || char(10) || '[server] no result received; timed out' WHERE status='running' AND started_at<?`, []any{t, t - 4*3600}},
 		{`DELETE FROM metrics WHERE ts<?`, []any{t - int64(metricRetention.Seconds())}},
+		{`DELETE FROM interface_metrics WHERE ts<?`, []any{t - int64(metricRetention.Seconds())}},
 		{`DELETE FROM sessions WHERE expires_at<?`, []any{t}},
 		{`DELETE FROM actions WHERE kind='sensor' AND created_at<?`, []any{t - 7*86400}},
 	}

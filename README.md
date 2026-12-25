@@ -4,7 +4,7 @@
 
 Endpoint monitoring and patch management, in the spirit of Tanium: a central server with a web console, and a small agent on every machine that reports live stats, answers questions across the fleet in seconds, and installs updates on demand.
 
-**Supported endpoints:** Windows (Windows Update), Debian/Ubuntu (apt), Fedora/RHEL/Rocky/Alma (dnf4 and dnf5), Alpine (apk).
+**Supported endpoints:** Windows (Windows Update), Debian/Ubuntu (apt), Fedora/RHEL/Rocky/Alma (dnf4 and dnf5), Alpine (apk). MikroTik routers, UniFi access points and switches, and other devices with SNMP are monitored through an agent near them. See [Network devices](#network-devices).
 
 ## Features
 
@@ -14,7 +14,8 @@ Endpoint monitoring and patch management, in the spirit of Tanium: a central ser
 - **Software inventory:** what is installed where, including on endpoints that are offline. The Software page lists every package and program with its versions and endpoint counts. Search by name and version, such as `openssl 3.0`, and open a result to see the endpoints. Each endpoint's page has its own list and says when it was collected.
   - Covers dpkg, rpm and apk packages, and Windows programs installed for all users.
   - Agents collect the list on start, every hour and after patching, and send it only when it has changed or the server doesn't have it.
-- **CVE matching (off by default):** lists known vulnerabilities in installed packages, with severity, affected endpoints and the fixed version if there is one, across the fleet and per endpoint. See [CVE matching](#cve-matching).
+- **CVE matching (off by default):** lists known vulnerabilities in installed packages, with severity, affected endpoints and the fixed version if there is one, across the fleet and per endpoint. Endpoints without advisories of their own show likely CVEs. See [CVE matching](#cve-matching).
+- **Hardening:** finds settings that weaken an endpoint's security, such as SSH logins with a password, a firewall that is off or files that any user can change. Each finding says what was found, why it matters and how to fix it, and can be accepted as a known risk. See [Hardening](#hardening).
 - **Interact (questions):** ask every endpoint, or a filtered set, a question and get grouped answers in about a second. Examples: installed version of a package, matching packages, service status, listening ports, top processes, logged-in users, file exists, file SHA-256, reboot pending, uptime.
 - **Patching:**
   - Each agent scans for updates on start, every 4 h, and on demand.
@@ -42,6 +43,7 @@ Endpoint monitoring and patch management, in the spirit of Tanium: a central ser
   - Endpoints still working on an earlier deployment of the same kind are left out. Patching, agent updates and reboots never run at the same time on one endpoint. Agent updates and reboots also wait for the health check of a patch rollout; a reboot that has waited for an hour expires.
 - **Actions:** every deployment, scan and reboot is tracked per endpoint, with live streaming output, status, cancel, and expiry for endpoints that stay offline.
 - **Notifications:** push alerts to your iPhone, iPad or Mac through [brrr](https://brrr.now) when an endpoint goes offline, an action fails, a scan finds new security updates, a disk fills up, or CPU or memory usage stays high. See [Notifications](#notifications).
+- **Network devices:** routers, access points and switches show up as endpoints, with a traffic chart per interface. RouterOS can be updated and restarted from the console. See [Network devices](#network-devices).
 - **Fast dispatch:** agents long-poll the server, so jobs start within a second without opening any inbound port on the endpoint.
 
 ## Architecture
@@ -56,6 +58,7 @@ Endpoint monitoring and patch management, in the spirit of Tanium: a central ser
 
 - `cmd/ranium-server`: one binary. The console is embedded, and storage is SQLite with no CGO.
 - `cmd/ranium-agent`: a static binary with no runtime dependencies. It installs itself as a systemd unit, an OpenRC service on Alpine, or a Windows Service.
+- `internal/agent/devices`: polls devices that can't run an agent, over the RouterOS REST API, the UniFi Network API or SNMP.
 - `internal/agent/pkgmgr`: the `apt`, `dnf`, `apk` and `windows` backends. Windows drives the Windows Update Agent COM API through PowerShell, so it needs no extra modules.
 
 ## Install the server
@@ -236,14 +239,15 @@ Turn it on under **Settings → CVE matching**. The server then downloads the di
 | Debian 12 and later | Yes, including CVEs without a fix |
 | Alpine, AlmaLinux, Rocky Linux | Yes, but only CVEs that the distribution has fixed. It doesn't publish the others |
 | Releases past their end of life | Older CVEs only, with a warning |
-| Fedora, and testing or rolling releases such as Debian sid and Alpine edge | No: there are no advisories for them |
-| Red Hat Enterprise Linux | No: advisories are per product stream, which can't be told from the installed packages |
+| Fedora, and testing or rolling releases such as Debian sid and Alpine edge | Only [likely CVEs](#likely-cves): there are no advisories for them |
+| Red Hat Enterprise Linux | Only [likely CVEs](#likely-cves): advisories are per product stream, which can't be told from the installed packages |
 | Windows | No: matching programs to CVEs by name would be guesswork. Windows Update still reports missing security updates |
 
 Anything not covered is shown as *not covered*, never as having no vulnerabilities.
 
 - **Matching** uses the distribution's advisories and version ordering, so a backported fix counts as fixed even though the upstream version looks old.
 - **Severity** is the distribution's own rating if it has one, and otherwise the CVSS 3 score. CVEs that only have a CVSS 4 score, or none, are *not rated*. AlmaLinux and Rocky Linux rate an advisory as a whole, so all its CVEs share that rating.
+- **Group by package** lists each source package with its number of CVEs instead, in the CVE list and on each endpoint. Click one to see its CVEs.
 - **Downloads:** only for distributions your endpoints run. The first one is about 1 GB for Ubuntu, 100 MB for Debian and 10 MB for each of the others. It is unpacked as it arrives, not stored; what is kept takes about 100 MB for everything. After that the server checks once a day and downloads only the records that changed.
 - **Failures:** Settings shows when each distribution was last refreshed and any error. The previous data stays in use, and the server tries again every hour.
 - **Without internet access**, copy `<distribution>/all.zip` from `https://osv-vulnerabilities.storage.googleapis.com` for `Alpine`, `AlmaLinux`, `Rocky Linux`, `Debian` and `Ubuntu` to an internal web server, and set `--advisory-url` to it. The web server must support range requests and send an `ETag`, as nginx and Apache do.
@@ -253,16 +257,78 @@ Anything not covered is shown as *not covered*, never as having no vulnerabiliti
   - Ubuntu's FIPS packages aren't covered.
 - Turning it off deletes the downloaded data.
 
+### Likely CVEs
+
+An endpoint that isn't covered is compared with the advisories of the distributions your other endpoints run. If one of those has shipped the same version of a package and lists a CVE for it, the CVE is marked *likely*, with the name of that distribution. This is on by default once CVE matching is, and can be turned off under **Settings → CVE matching**.
+
+- "Same version" means the upstream version, such as 3.0.13, of the same package. Common packages that distributions name differently, such as `apache2` and `httpd`, are recognized; the list is in `internal/server/pkgnames.go`. Others aren't found.
+- Kernels are matched too (`linux`, `kernel`, `linux-lts`), if both are at the same point release, such as 6.12.48. The kernels of RHEL and Ubuntu always say x.y.0, whatever they contain, so they are only compared with close relatives.
+- Distributions list thousands of CVEs for a kernel, so the likely ones are summed up in one line, in the CVE list and on each endpoint. *Show* lists them, and so does a search.
+- Close relatives, such as RHEL and AlmaLinux 9, or Linux Mint and Ubuntu, number their builds alike. Then the whole version is compared, so a build that has the fix isn't listed, and more distant distributions aren't used for that package.
+- Between other distributions this can be wrong: they often fix a CVE without changing the upstream version. Check the distribution's own security pages.
+- A fix in a distribution's first package of an upstream version, such as 6.12.48-1, is taken to have come with that version, so other builds of 6.12.48 aren't listed. Now and then the distribution added the patch itself, and then a real CVE is missed.
+- Likely CVEs are never counted as confirmed, and don't say that an update is available.
+- It needs at least one covered endpoint, since only those distributions' advisories are downloaded. Windows is left out.
+
+## Hardening
+
+Agents check their endpoint's configuration shortly after they start, every hour, and when you press *Check now* on its page or *Check all endpoints* on the **Hardening** page. Ranium only reports: it never changes a setting.
+
+| | Checks |
+|---|---|
+| All | services that often have no password (Redis, MongoDB, the Docker API and others) and unencrypted ones (Telnet, FTP) listening on the network, Secure Boot, whether the agent reaches the server over verified HTTPS |
+| Linux | SSH (root and password logins, empty passwords, outdated algorithms), accounts without a password or with user ID 0, outdated password hashes, sudo and doas rules without a password, access to password and key files, files run by root that others can change, setuid shells and interpreters, sticky bits, the Docker socket, firewall, kernel settings, SELinux or AppArmor, unsigned package repositories |
+| Windows | firewall, virus protection, SMB 1 and signing, Remote Desktop without NLA, User Account Control, guest account, stored logon password, WDigest, LM and NTLMv1, LSA protection, elevated installers, BitLocker (workstations only) |
+
+- A check that can't be completed is shown as *couldn't check* with the reason, never as passed.
+- **Accepting a finding** on an endpoint covers what it lists at that moment. If something else turns up in the same check, it is a problem again. A check can also be accepted for all endpoints, whatever it finds.
+- The dashboard counts endpoints with critical or high findings that aren't accepted.
+- **Limits:** the firewall check only sees the endpoint's own firewall and looks for rules that drop incoming connections by default. The checks for listening services can't tell whether a password is set. SSH `Match` blocks are checked one at a time, not in combination. Kernel settings, SELinux, AppArmor and Secure Boot are skipped in containers, which share them with the host.
+- Agents from before this feature need updating first.
+
+## Network devices
+
+Routers, access points and switches can't run the agent. An agent on an always-on machine that can reach them polls them instead, and the server never connects to them itself. Add one with **Add network device** on the Endpoints page, or under **Settings → Network devices**. No extra agent is needed, but it has to be up to date.
+
+| | MikroTik (RouterOS 7) | UniFi | Any device with SNMP |
+|---|---|---|---|
+| Connects to | the router, over HTTPS | the UniFi console or controller, over HTTPS; one connection adds all its devices | the device, over SNMP v2c or v3 |
+| CPU, memory, traffic, uptime | yes | yes | if the device provides them |
+| Traffic per interface | yes | no | yes |
+| Clients and radios | no | yes | clients, on UniFi access points |
+| Update check | yes | only that there is an update | no |
+| Install updates | yes, with RouterBOOT firmware | no, use the UniFi application | no |
+| Restart | yes | yes | no |
+
+- **MikroTik:** turn on the `www-ssl` service, which needs a certificate, and create a user for Ranium. Its group needs the policies `read,api,rest-api` for monitoring, also `write,policy` to check for updates, and also `reboot` to install them or restart. For example:
+
+  ```
+  /user group add name=ranium policy=read,write,policy,reboot,api,rest-api
+  /user add name=ranium group=ranium password=...
+  ```
+
+- **UniFi:** needs UniFi Network 9 or later. Create an API key in UniFi Network under Settings → Control Plane → Integrations. An access point without a controller can be added with SNMP.
+- **Updates and restarts** are off until you allow them for the connection. Without that, Ranium only reads.
+  - Updating RouterOS always restarts the router and cuts off what is behind it. So routers are only updated or restarted when you select them or target MikroTik endpoints, not by an action for all endpoints or a tag. They are also left out when a deployment never reboots.
+  - The job waits until the router is back and checks the version it runs. It fails if that takes over 15 minutes.
+  - If the router's update channel only offers an older version than the installed one, that isn't shown as an update.
+  - Patch rules, schedules and waves apply to routers too. RouterOS updates carry no security flag, so *security only* never installs them.
+- **Alerts:** a device counts as offline once the agent has had no answer from it for the set time. If the agent itself goes offline, you get one alert for it and none for the devices behind it.
+- **Limits:** hardening checks, software lists and CVE matching don't cover network devices. At most 128 interfaces are kept per device.
+
 ## Security notes
 
 - **Use HTTPS in production.** Pass `--tls-cert/--tls-key` or put the server behind a TLS-terminating proxy and set `--public-url https://…` and `--secure-cookies`. Over plain HTTP, agent tokens and console sessions travel in the clear.
 - **Behind a proxy, also set `--trusted-proxies`.** Failed logins are limited per client address, taken from `X-Forwarded-For` if the request comes from a trusted proxy. Without it all clients share the proxy's address, so anyone's failed logins block yours. The proxy must add to or set that header: Caddy does by default, nginx needs `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`.
 - Agents enroll with a shared token (rotatable in Settings) and then get a per-endpoint credential. Only its SHA-256 hash is stored on the server.
-- The agent runs as root/SYSTEM but only executes a fixed set of job types: scan, patch, reboot and the built-in sensors. **There is no arbitrary command execution.** Package names and patch rule patterns from the server are validated before being passed to the package manager.
+- The agent runs as root/SYSTEM but only executes a fixed set of job types: scan, patch, reboot, agent update, configuration check and the built-in sensors. **There is no arbitrary command execution.** Package names and patch rule patterns from the server are validated before being passed to the package manager.
 - The console can start a server update but not choose what is installed: the root helper always takes the latest release from the repository `install.sh` was run for, and reads nothing the server wrote.
 - Agents report the name, version, architecture, source package and publisher of installed software. It is stored in the server's database until the endpoint is removed, and is never sent anywhere else.
+- Hardening results contain account names, file paths, repository addresses (without passwords) and listening services, but never a password or hash. They are stored in the server's database until the endpoint is removed, and show where an endpoint is weak: protect the console and backups of the database accordingly.
 - CVE matching, once turned on, makes the server download files from `osv-vulnerabilities.storage.googleapis.com` (Google Cloud Storage) or your `--advisory-url`. Matching happens on the server and the software list is not sent, but the requests show which of the five supported distributions you run. The files are checked for size and integrity, and only text is taken from them.
 - Notifications send hostnames, mount points and action names to brrr. The webhook secret is stored unencrypted in the server's database, and the console never shows it again after it is saved.
+- Credentials of network devices are encrypted for the chosen agent when you save them. The server keeps only the encrypted form, and the agent refuses to use it for another address. The key is in the agent's config file, so protect that machine. If the agent is reinstalled, enter the credentials again.
+- A self-signed certificate of a router or controller is accepted on the first connection. If it changes later, the agent stops connecting until you enter the credentials again. SNMP v2c isn't encrypted; prefer v3.
 - Console: bcrypt password, HttpOnly SameSite=Strict session cookie, a CSRF header on state-changing requests, login rate limiting, and a strict CSP. Changing the password signs out all other sessions.
 - Stopping the agent, or removing its endpoint in the console, lets a running installation finish. On Linux the agent adds a service override for that, which allows 30 minutes (`ranium-agent.service.d` for systemd, `/etc/conf.d/ranium-agent` for OpenRC).
 

@@ -1,7 +1,10 @@
 // Ranium console — dependency-free SPA.
 import { lineChart } from './chart.js';
+import { endpointExpander } from './expand.js';
 import { softwareViews } from './software.js';
 import { vulnViews } from './vulns.js';
+import { hardeningViews } from './hardening.js';
+import { deviceViews } from './devices.js';
 
 // ---------------------------------------------------------------- utilities
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -98,6 +101,12 @@ function meter(v) {
   const cls = level(v);
   return `<div class="meter ${cls}"><div class="bar"><i style="width:${Math.min(100, Math.max(0, v || 0))}%"></i></div><span class="v">${fmtPct(v)}</span></div>`;
 }
+// Devices without an agent say what they support and which values they lack.
+const isDevice = (e) => !!e.connection_id;
+const supports = (e, kind) => !isDevice(e) || (e.info.supports || []).includes(kind);
+const lacks = (e, key) => (e.metrics?.lacks || []).includes(key);
+const OS_NAMES = { linux: 'Linux', windows: 'Windows', routeros: 'MikroTik', unifi: 'UniFi', network: 'SNMP' };
+const osName = (os) => OS_NAMES[os] || titleCase(os);
 const maxDisk = (m) => Math.max(0, ...((m && m.disks) || []).map((d) => d.percent));
 
 const SEV = { critical: 'critical', important: 'serious', moderate: 'warning', low: '' };
@@ -135,7 +144,7 @@ function progressText(a) {
   if (c.cancelled) bits.push(`${c.cancelled} cancelled`);
   return bits.join(', ');
 }
-const KIND_LABEL = { patch: 'Patch', scan: 'Scan', reboot: 'Reboot', sensor: 'Question', update_agent: 'Agent update' };
+const KIND_LABEL = { patch: 'Patch', scan: 'Scan', reboot: 'Reboot', sensor: 'Question', update_agent: 'Agent update', hardening: 'Configuration check' };
 
 function copyButton(text) {
   return `<button class="btn" data-copy="${esc(text)}" type="button">Copy</button>`;
@@ -274,7 +283,7 @@ async function createAction(req, { quiet = false } = {}) {
   try {
     const r = await post('/api/actions', req);
     if (!quiet) {
-      const why = req.kind === 'update_agent' ? 'already up to date' : 'nothing to install';
+      const why = req.kind === 'update_agent' ? 'already up to date' : req.kind === 'hardening' ? 'the agent needs updating' : req.kind !== 'patch' ? 'not possible on them' : 'nothing to install';
       const extra = (r.skipped ? ` (${r.skipped} endpoint(s) skipped: ${why})` : '') + leftOutText(r.action.left_out);
       if (r.action.not_before > Date.now() / 1000) toast(`Action #${r.action.id} scheduled for ${fmtTime(r.action.not_before)} on ${r.action.total} endpoint(s)${extra}`, 'ok');
       else trackAction(r.action, extra);
@@ -396,7 +405,7 @@ function initPatchWaves(el) {
 
 function scheduleModal({ schedule: s, endpoints, onDone }) {
   const p = s?.params || {}, ro = p.rollout;
-  const targets = [['{}', 'All endpoints'], ...['linux', 'windows'].map((os) => [JSON.stringify({ os }), `${titleCase(os)} endpoints`]),
+  const targets = [['{}', 'All endpoints'], ...['linux', 'windows', ...(endpoints.some((e) => e.info.os === 'routeros') ? ['routeros'] : [])].map((os) => [JSON.stringify({ os }), `${osName(os)} endpoints`]),
     ...[...new Set(endpoints.flatMap((e) => e.tags))].sort().map((tag) => [JSON.stringify({ tag }), `Tagged ${tag}`])];
   let target = JSON.stringify(s?.filter || {});
   if (s?.endpoint_ids?.length) {
@@ -455,7 +464,7 @@ function scheduleTarget(s, endpoints) {
     return e ? e.hostname : `${plural(s.endpoint_ids.length, 'selected endpoint')}`;
   }
   const f = s.filter || {};
-  const bits = [f.os && `${titleCase(f.os)} endpoints`, f.tag && `Tagged ${f.tag}`, f.pkg_manager && `Using ${f.pkg_manager}`, f.query && `Matching “${f.query}”`, f.online_only && 'Online'].filter(Boolean);
+  const bits = [f.os && `${osName(f.os)} endpoints`, f.tag && `Tagged ${f.tag}`, f.pkg_manager && `Using ${f.pkg_manager}`, f.query && `Matching “${f.query}”`, f.online_only && 'Online'].filter(Boolean);
   return bits.join(', ') || 'All endpoints';
 }
 function scheduleWhat(s) {
@@ -532,12 +541,14 @@ const blocked = (d) => !!d && d.kind !== 'approved';
 const leftOutCount = (l) => (l ? new Set(l.updates.map((u) => u.id)).size : 0);
 function leftOutText(l) {
   if (!l) return '';
-  const n = leftOutCount(l), old = l.old_agents.length;
-  return ` (left out by patch rules: ${[n && plural(n, 'update'), old && `${plural(old, 'endpoint')} with an old agent`].filter(Boolean).join(' and ')})`;
+  const n = leftOutCount(l), old = l.old_agents.length, dev = l.devices?.length;
+  const rules = [n && plural(n, 'update'), old && `${plural(old, 'endpoint')} with an old agent`].filter(Boolean).join(' and ');
+  return [rules && ` (left out by patch rules: ${rules})`, dev && ` (${plural(dev, 'network device')} left out)`].filter(Boolean).join('');
 }
 const oldAgentsHTML = (refs) => `<strong>${plural(refs.length, 'endpoint')}</strong> left out because the agent is too old to enforce patch rules: ${refs.slice(0, 10).map((e) => `<a href="#/endpoints/${esc(e.id)}">${esc(e.hostname)}</a>`).join(', ')}${refs.length > 10 ? ` and ${refs.length - 10} more` : ''}. Update the agent, then deploy again.`;
+const devicesOutHTML = (l) => `<strong>${plural(l.devices.length, 'network device')}</strong> left out: ${l.devices.slice(0, 10).map((e) => `<a href="#/endpoints/${esc(e.id)}">${esc(e.hostname)}</a>`).join(', ')}${l.devices.length > 10 ? ` and ${l.devices.length - 10} more` : ''}. ${l.no_reboot ? 'Updating them always restarts them, which this deployment doesn\'t allow.' : 'Updating them restarts them and cuts off what is behind them, so they are only included when you select them, or target MikroTik endpoints.'}`;
 function leftOutHTML(l, max = 200) {
-  return `${l.old_agents.length ? `<div class="callout" style="margin-bottom:12px"><span>${oldAgentsHTML(l.old_agents)}</span></div>` : ''}
+  return `${l.devices?.length ? `<div class="callout" style="margin-bottom:12px"><span>${devicesOutHTML(l)}</span></div>` : ''}${l.old_agents.length ? `<div class="callout" style="margin-bottom:12px"><span>${oldAgentsHTML(l.old_agents)}</span></div>` : ''}
     ${l.updates.length ? `<div class="table-wrap"><table><thead><tr><th>Update</th><th>Why</th><th class="right">Endpoints</th></tr></thead><tbody>${l.updates.slice(0, max).map((u) => `<tr>
       <td><strong>${esc(u.name)}</strong>${u.version ? ` <span class="mono faint">${esc(u.version)}</span>` : ''}</td><td>${decisionBadge(u)}<div class="faint small">${esc(decisionText(u))}</div></td>
       <td class="right num" title="${esc(u.endpoints.slice(0, 30).map((e) => e.hostname).join(', '))}">${u.endpoints.length}</td></tr>`).join('')}
@@ -546,6 +557,7 @@ function leftOutHTML(l, max = 200) {
 
 function ruleModal({ rule, endpoints, onDone }) {
   const scopes = [['', 'All endpoints'], ['os:linux', 'Linux endpoints'], ['os:windows', 'Windows endpoints'],
+    ...(rule?.os === 'routeros' || endpoints.some((e) => e.info.os === 'routeros') ? [['os:routeros', 'MikroTik endpoints']] : []),
     ...[...new Set([...endpoints.flatMap((e) => e.tags), ...(rule?.tag ? [rule.tag] : [])])].sort().map((t) => [`tag:${t}`, `Tagged ${t}`])];
   const scope = rule?.tag ? `tag:${rule.tag}` : rule?.os ? `os:${rule.os}` : '';
   modal({
@@ -595,19 +607,20 @@ async function setApproval(manager, id, name, versions, approve) {
   } catch (e) { toast(e.message, 'error'); return false; }
 }
 
-function patchModal({ target, endpointIds, filter, packages, count }) {
+function patchModal({ target, endpointIds, filter, packages, count, router }) {
   const selected = packages && packages.length;
   modal({
     title: selected ? 'Deploy selected updates' : 'Deploy patches',
     body: `
       <div class="muted">Target: <strong style="color:var(--text)">${esc(target)}</strong>${count != null ? ` <span class="faint">(${count} endpoint${count === 1 ? '' : 's'})</span>` : ''}</div>
-      ${selected ? `<div><h3>Updates</h3><div class="chips">${packages.slice(0, 40).map((p) => `<span class="chip">${esc(p.label)}</span>`).join('')}${packages.length > 40 ? `<span class="chip">+${packages.length - 40} more</span>` : ''}</div></div>` : `
+      ${router ? '<div class="callout"><span>The router installs the updates and restarts. Everything behind it is offline for a few minutes.</span></div>' : ''}
+      ${selected ? `<div><h3>Updates</h3><div class="chips">${packages.slice(0, 40).map((p) => `<span class="chip">${esc(p.label)}</span>`).join('')}${packages.length > 40 ? `<span class="chip">+${packages.length - 40} more</span>` : ''}</div></div>` : router ? '<input type="radio" name="mode" value="all" checked hidden>' : `
       <div><h3>What to install</h3><div class="radio-cards">
         <label class="radio-card"><input type="radio" name="mode" value="security" checked><div>Security updates only<small>Packages flagged by the vendor as security fixes (apt -security pocket, dnf advisories, Windows security/critical). Not available on Alpine.</small></div></label>
         <label class="radio-card"><input type="radio" name="mode" value="all"><div>All available updates<small>Upgrades every package that has a newer version / every applicable Windows update.</small></div></label>
       </div></div>`}
       <div id="pm-rules" aria-live="polite" hidden></div>
-      <label>Reboot<select name="reboot">${optionsHTML(REBOOTS, 'if_required')}</select></label>
+      <label${router ? ' hidden' : ''}>Reboot<select name="reboot">${optionsHTML(REBOOTS, 'if_required')}</select></label>
       ${count === 1 ? '' : patchWavesHTML({ count })}
       ${whenHTML({ now: true, repeat: !selected })}
       <label>Action name (optional)<input name="name" placeholder="e.g. December security rollup"></label>
@@ -631,9 +644,9 @@ function patchModal({ target, endpointIds, filter, packages, count }) {
         const r = await post('/api/patches/preview', req).catch(() => ({}));
         if (n !== asked) return;
         box.hidden = !r.left_out && !r.message;
-        box.innerHTML = r.left_out ? `<h3>Left out by patch rules</h3>${leftOutHTML(r.left_out, 5)}` : `<div class="muted">As things stand: ${esc(r.message || '')}.</div>`;
+        box.innerHTML = r.left_out ? `<h3>Left out</h3>${leftOutHTML(r.left_out, 5)}` : `<div class="muted">As things stand: ${esc(r.message || '')}.</div>`;
       };
-      $$('input[name=mode]', el).forEach((x) => x.addEventListener('change', preview));
+      $$('input[name=mode], select[name=reboot]', el).forEach((x) => x.addEventListener('change', preview));
       preview();
     },
   });
@@ -680,7 +693,7 @@ function agentUpdateModal({ target, endpointIds, filter, count }) {
 }
 
 async function simpleAction(kind, endpointIds, label) {
-  if (kind === 'reboot' && !(await confirmModal('Reboot endpoints', `Reboot ${esc(label)}? Users will be disconnected.`, 'Reboot', true))) return null;
+  if (kind === 'reboot' && !(await confirmModal('Reboot endpoints', `Reboot ${esc(label)}? Users will be disconnected. Restarting a router or access point also cuts off everything behind it.`, 'Reboot', true))) return null;
   if (kind === 'update_agent' && !(await confirmModal('Update agent', `Update the Ranium agent on ${esc(label)} to the build this server distributes? Each agent downloads it, verifies its SHA-256, replaces itself and restarts (a few seconds offline).`, 'Update agent'))) return null;
   return createAction({ kind, endpoint_ids: endpointIds });
 }
@@ -734,8 +747,12 @@ function offlineAlertsModal(endpoints, onDone) {
 
 // ---------------------------------------------------------------- router
 let current = null; // { cleanup }
-const { tabs, viewCVEs, viewCVE, mountEndpointCVEs, mountAdvisorySettings } = vulnViews({ $, esc, get, api, post, ago, fmtTime, plural: (...a) => plural(...a), poller, toast, confirmModal });
-const { viewSoftware, viewSoftwareDetail, mountEndpointSoftware } = softwareViews({ tabs, $, esc, get, ago, fmtTime, plural: (...a) => plural(...a), onlinePill, poller, toast });
+// For the lists that open to show their endpoints.
+const expander = (...a) => endpointExpander({ $, esc, icon, plural }, ...a);
+const { tabs, viewCVEs, viewCVE, mountEndpointCVEs, mountAdvisorySettings } = vulnViews({ $, esc, get, api, post, ago, fmtTime, plural: (...a) => plural(...a), poller, toast, confirmModal, expander });
+const { viewSoftware, viewSoftwareDetail, mountEndpointSoftware } = softwareViews({ tabs, $, esc, get, ago, fmtTime, plural: (...a) => plural(...a), onlinePill, poller, toast, expander });
+const { viewHardening, viewCheck, mountEndpointHardening } = hardeningViews({ $, esc, get, post, ago, fmtTime, plural: (...a) => plural(...a), poller, toast, modal, createAction });
+const { addDevice, mountConnections, mountInterfaces } = deviceViews({ $, $$, esc, api, get, post, ago, fmtTime, fmtRate, plural: (...a) => plural(...a), poller, toast, modal, confirmModal, icon, optionsHTML });
 const routes = [
   [/^\/?$/, 'dashboard', viewDashboard],
   [/^\/endpoints\/?$/, 'endpoints', viewEndpoints],
@@ -747,6 +764,8 @@ const routes = [
   [/^\/software\/cves$/, 'software', viewCVEs],
   [/^\/cves\/(CVE-[\d-]+)$/, 'software', viewCVE],
   [/^\/software\/([^/]+)\/([^/]+)$/, 'software', viewSoftwareDetail],
+  [/^\/hardening\/?$/, 'hardening', viewHardening],
+  [/^\/hardening\/([\w-]+)$/, 'hardening', viewCheck],
   [/^\/schedules\/?$/, 'schedules', viewSchedules],
   [/^\/actions\/?$/, 'actions', viewActions],
   [/^\/actions\/(\d+)$/, 'actions', viewAction],
@@ -872,6 +891,7 @@ function viewDashboard(el) {
       $('#d-facts').innerHTML = fact('#/endpoints', `${s.online} of ${s.total}`, 'online')
         + fact('#/patches', s.total_updates, `${s.total_updates === 1 ? 'update' : 'updates'} on ${plural(s.needs_updates, 'endpoint')}`)
         + fact('#/endpoints?filter=reboot', s.reboot_required, 'waiting to reboot')
+        + (s.misconfigured ? fact('#/hardening', s.misconfigured, `${s.misconfigured === 1 ? 'endpoint' : 'endpoints'} with a risky configuration`, 'alert') : '')
         + (s.server_update ? fact('#/settings', esc(s.server_update), 'server update available') : '')
         + fact('#/endpoints', bad, bad ? `scan ${bad === 1 ? 'problem' : 'problems'} (${s.scan_errors} failed, ${s.stale_scans} older than 24h)` : 'scan problems', bad ? 'alert' : '');
       if (!plate.contains(document.activeElement)) drawPlate();
@@ -906,12 +926,12 @@ document.addEventListener('click', (ev) => {
 function viewEndpoints(el) {
   const qs = new URLSearchParams(location.hash.split('?')[1] || '');
   const st = { list: [], selected: new Set(), q: '', os: '', pm: '', tag: '', status: qs.get('filter') || '', sort: 'hostname', dir: 1 };
-  el.innerHTML = `<div class="band"><div class="page-head"><h1>Endpoints</h1><span class="sub" id="e-count"></span></div></div>
+  el.innerHTML = `<div class="band"><div class="page-head"><h1>Endpoints</h1><span class="sub" id="e-count"></span><span class="spacer"></span><button class="btn" id="e-add" type="button">Add network device…</button></div></div>
     <div class="body"><div class="toolbar">
       <input class="search" type="search" placeholder="Search hostname, IP, OS…" id="f-q">
       <select id="f-status"><option value="">All statuses</option><option value="online">Online</option><option value="offline">Offline</option><option value="updates">Needs updates</option><option value="security">Needs security updates</option><option value="reboot">Reboot pending</option><option value="agent">Agent update available</option><option value="alerts-off">Offline alerts off</option></select>
-      <select id="f-os"><option value="">All OS</option><option value="linux">Linux</option><option value="windows">Windows</option></select>
-      <select id="f-pm"><option value="">All package managers</option><option>apt</option><option>dnf</option><option>apk</option><option>windows</option></select>
+      <select id="f-os"><option value="">All OS</option></select>
+      <select id="f-pm"><option value="">All package managers</option><option>apt</option><option>dnf</option><option>apk</option><option>windows</option><option>routeros</option></select>
       <select id="f-tag"><option value="">All tags</option></select>
     </div>
     <div class="selbar" id="selbar" hidden>
@@ -932,11 +952,12 @@ function viewEndpoints(el) {
         <th class="sortable" data-sort="updates">Updates</th></tr></thead>
       <tbody id="e-body"></tbody></table></div></div>`;
   $('#f-status').value = st.status;
+  $('#e-add').addEventListener('click', () => addDevice());
 
   const filtered = () => {
     const q = st.q.toLowerCase();
     return st.list.filter((e) => {
-      if (q && !`${e.hostname} ${(e.info.ips || []).join(' ')} ${osLabel(e.info)} ${e.tags.join(' ')}`.toLowerCase().includes(q)) return false;
+      if (q && !`${e.hostname} ${(e.info.ips || []).join(' ')} ${osLabel(e.info)} ${e.info.model || ''} ${e.tags.join(' ')}`.toLowerCase().includes(q)) return false;
       if (st.os && e.info.os !== st.os) return false;
       if (st.pm && e.info.pkg_manager !== st.pm) return false;
       if (st.tag && !e.tags.includes(st.tag)) return false;
@@ -982,18 +1003,18 @@ function viewEndpoints(el) {
       const m = e.metrics || {};
       const upd = e.update_count
         ? `<span class="num">${e.update_count}</span>${e.security_count ? `<span class="sec-count">${e.security_count} security</span>` : ''}`
-        : (e.scanned_at ? `<span class="pill good-text" style="gap:5px">${icon('check')}Up to date</span>` : '<span class="faint">Not scanned</span>');
+        : !supports(e, 'scan') ? '<span class="faint">–</span>' : (e.scanned_at ? `<span class="pill good-text" style="gap:5px">${icon('check')}Up to date</span>` : '<span class="faint">Not scanned</span>');
       const under = `${e.reboot_required ? `<span class="badge warning">${icon('restart')}Reboot</span>` : ''}${e.agent_update_available ? '<span class="badge info" title="This server distributes a different agent build">Agent update</span>' : ''}${e.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join('')}${offlineAlertsOff(e)}`;
       const on = st.selected.has(e.id);
       return `<tr class="clickable ${on ? 'sel' : ''}" data-href="#/endpoints/${esc(e.id)}">
         <td class="check"><input type="checkbox" data-sel="${esc(e.id)}" ${on ? 'checked' : ''} aria-label="Select ${esc(e.hostname)}"></td>
         <td><a class="name" href="#/endpoints/${esc(e.id)}">${esc(e.hostname)}</a>${under ? `<div class="under">${under}</div>` : ''}</td>
         <td>${onlinePill(e)}</td>
-        <td class="hide-sm">${esc(osLabel(e.info))}<div class="faint small">${esc(e.info.pkg_manager || '')}, ${esc(e.info.arch || '')}</div></td>
+        <td class="hide-sm">${esc(osLabel(e.info))}<div class="faint small">${esc(isDevice(e) ? e.info.model || '' : `${e.info.pkg_manager || ''}, ${e.info.arch || ''}`)}</div></td>
         <td class="mono hide-md">${esc((e.info.ips || [])[0] || '–')}</td>
-        <td class="hide-sm">${e.online ? meter(m.cpu_percent) : '<span class="faint">–</span>'}</td>
-        <td class="hide-sm">${e.online ? meter(m.mem_percent) : '<span class="faint">–</span>'}</td>
-        <td class="hide-sm">${meter(maxDisk(m))}</td>
+        <td class="hide-sm">${e.online && !lacks(e, 'cpu') ? meter(m.cpu_percent) : '<span class="faint">–</span>'}</td>
+        <td class="hide-sm">${e.online && !lacks(e, 'mem') ? meter(m.mem_percent) : '<span class="faint">–</span>'}</td>
+        <td class="hide-sm">${lacks(e, 'disks') ? '<span class="faint">–</span>' : meter(maxDisk(m))}</td>
         <td class="nowrap upd">${upd}${e.scan_error ? ` <span class="badge critical" title="${esc(e.scan_error)}">Scan error</span>` : ''}</td></tr>`;
     }).join('');
   };
@@ -1005,6 +1026,8 @@ function viewEndpoints(el) {
     const cur = sel.value;
     sel.innerHTML = '<option value="">All tags</option>' + tags.map((t) => `<option>${esc(t)}</option>`).join('');
     sel.value = tags.includes(cur) ? cur : '';
+    const oses = [...new Set(['linux', 'windows', ...st.list.map((e) => e.info.os).filter(Boolean)])];
+    if ($('#f-os').options.length !== oses.length + 1) { $('#f-os').innerHTML = optionsHTML([['', 'All OS'], ...oses.map((o) => [o, osName(o)])], st.os); }
     render();
   };
 
@@ -1050,7 +1073,7 @@ function viewEndpoint(el, id) {
   let range = 3600;
   const st = { ep: null, selected: new Set(), updFilter: '' };
   el.innerHTML = '<div class="band"><h1>&nbsp;</h1></div>';
-  let mounted = false, closeMenu = () => {}, closeSoftware = () => {}, closeCVEs = () => {};
+  let mounted = false, closeMenu = () => {}, closeSoftware = () => {}, closeCVEs = () => {}, closeHardening = () => {}, interfaces = null;
 
   const mount = () => {
     el.innerHTML = `
@@ -1076,35 +1099,43 @@ function viewEndpoint(el, id) {
       <div class="grid main-side roomy">
         <div class="panel"><div class="card-head"><h2>Performance</h2><span class="faint small" id="ep-sampled"></span><span class="spacer"></span>${rangeSeg(range)}</div>
           <div class="grid g2 roomy" id="ep-charts">
-            <div><div class="chart-title"><strong>CPU</strong></div><div id="c-cpu"></div></div>
-            <div><div class="chart-title"><strong>Memory</strong></div><div id="c-mem"></div></div>
-            <div><div class="chart-title"><strong>Fullest filesystem</strong></div><div id="c-disk"></div></div>
-            <div><div class="chart-title"><strong>Network</strong><span class="legend"><span><i style="background:var(--series-1)"></i>Received</span><span><i style="background:var(--series-2)"></i>Sent</span></span></div><div id="c-net"></div></div>
+            <div data-value="cpu"><div class="chart-title"><strong>CPU</strong></div><div id="c-cpu"></div></div>
+            <div data-value="mem"><div class="chart-title"><strong>Memory</strong></div><div id="c-mem"></div></div>
+            <div data-value="disks"><div class="chart-title"><strong>Fullest filesystem</strong></div><div id="c-disk"></div></div>
+            <div data-value="net"><div class="chart-title"><strong>Network</strong><span class="legend"><span><i style="background:var(--series-1)"></i>Received</span><span><i style="background:var(--series-2)"></i>Sent</span></span></div><div id="c-net"></div></div>
           </div></div>
         <div class="panel"><h2>System</h2><dl class="kv" id="ep-info"></dl></div>
       </div>
-      <div class="panel"><h2>Filesystems</h2><div id="ep-disks"></div></div>
-      <div class="panel"><div class="card-head"><h2>Processes</h2><span class="faint small" id="proc-meta"></span><span class="spacer"></span>
+      <div class="panel" id="ep-interfaces" hidden></div>
+      <div class="panel" id="ep-fs"><h2>Filesystems</h2><div id="ep-disks"></div></div>
+      <div class="panel" id="ep-procs"><div class="card-head"><h2>Processes</h2><span class="faint small" id="proc-meta"></span><span class="spacer"></span>
           <input type="search" placeholder="Filter processes…" id="proc-q" hidden>
           <button class="btn btn-sm btn-primary" id="proc-toggle" type="button">Start live view</button></div>
         <div id="proc-body"></div></div>
-      <div class="panel"><div class="card-head"><h2 id="upd-title">Available updates</h2><span class="faint small" id="upd-scan"></span><span class="spacer"></span>
+      <div class="panel" id="ep-updates"><div class="card-head"><h2 id="upd-title">Available updates</h2><span class="faint small" id="upd-scan"></span><span class="spacer"></span>
           <input type="search" placeholder="Filter updates…" id="upd-q">
           <button class="btn btn-sm btn-primary" data-act="install-selected" type="button" disabled>Install selected</button></div>
         <div id="upd-err"></div>
         <div class="table-wrap"><table><thead><tr><th class="check"><input type="checkbox" id="upd-all" aria-label="Select all updates"></th><th>Update</th><th class="hide-sm">Installed</th><th>Available</th><th>Severity</th><th class="hide-sm">Source</th></tr></thead><tbody id="upd-body"></tbody></table></div></div>
       <div class="panel"><h2>Recent jobs</h2><div class="table-wrap"><table><thead><tr><th>Action</th><th>Status</th><th>Started</th><th class="hide-sm">Duration</th><th></th></tr></thead><tbody id="ep-jobs"></tbody></table></div></div>
+      <div class="panel" id="ep-hardening"></div>
       <div class="panel" id="ep-cves"></div>
       <div class="panel" id="ep-software"></div>
       </div>`;
     mounted = true;
     closeMenu = initMenu($('#ep-menu'));
-    closeCVEs = mountEndpointCVEs($('#ep-cves'), id);
-    closeSoftware = mountEndpointSoftware($('#ep-software'), id);
+    if (isDevice(st.ep)) {
+      ['#ep-hardening', '#ep-cves', '#ep-software', '#ep-procs'].forEach((s) => $(s).remove());
+      interfaces = mountInterfaces($('#ep-interfaces'), id);
+    } else {
+      closeHardening = mountEndpointHardening($('#ep-hardening'), id, () => st.ep.hostname);
+      closeCVEs = mountEndpointCVEs($('#ep-cves'), id);
+      closeSoftware = mountEndpointSoftware($('#ep-software'), id);
+    }
     renderProcs();
-    $('#proc-toggle').addEventListener('click', () => (live.on ? liveStop() : liveStart()));
-    $('#proc-q').addEventListener('input', (e) => { live.q = e.target.value.toLowerCase(); renderProcs(); });
-    $('#proc-body').addEventListener('click', (e) => {
+    $('#proc-toggle')?.addEventListener('click', () => (live.on ? liveStop() : liveStart()));
+    $('#proc-q')?.addEventListener('input', (e) => { live.q = e.target.value.toLowerCase(); renderProcs(); });
+    $('#proc-body')?.addEventListener('click', (e) => {
       const th = e.target.closest('[data-psort]');
       if (!th) return;
       const k = th.dataset.psort;
@@ -1130,7 +1161,7 @@ function viewEndpoint(el, id) {
       if (act === 'scan') { if (await simpleAction('scan', [id], ep.hostname)) setTimeout(loadJobs, 800); }
       if (act === 'reboot') { if (await simpleAction('reboot', [id], ep.hostname)) setTimeout(loadJobs, 800); }
       if (act === 'update_agent') { if (await simpleAction('update_agent', [id], ep.hostname)) setTimeout(loadJobs, 800); }
-      if (act === 'patch') patchModal({ target: ep.hostname, endpointIds: [id], count: 1 });
+      if (act === 'patch') patchModal({ target: ep.hostname, endpointIds: [id], count: 1, router: isDevice(ep) });
       if (act === 'tags') tagsModal([ep], load);
       if (act === 'offline_alerts') {
         const on = !ep.notify_offline;
@@ -1142,14 +1173,16 @@ function viewEndpoint(el, id) {
       }
       if (act === 'install-selected') {
         const pk = ep.updates.filter((u) => st.selected.has(u.id)).map((u) => ({ id: u.id, label: u.name }));
-        patchModal({ target: ep.hostname, endpointIds: [id], packages: pk, count: 1 });
+        patchModal({ target: ep.hostname, endpointIds: [id], packages: pk, count: 1, router: isDevice(ep) });
       }
       if (act === 'approve' || act === 'revoke') {
         const u = ep.updates.find((x) => x.id === e.target.closest('[data-id]').dataset.id);
         if (u && await setApproval(ep.info.pkg_manager, u.id, u.name, [u.new_version || ''], act === 'approve')) load();
       }
       if (act === 'delete') {
-        if (await confirmModal('Remove endpoint', `Remove <strong>${esc(ep.hostname)}</strong> and its history? If the agent is still installed it will re-enroll as a new endpoint; uninstall it first with <code>ranium-agent uninstall</code>.`, 'Remove', true)) {
+        const text = !isDevice(ep) ? '' : ep.info.os === 'unifi' ? `Remove <strong>${esc(ep.hostname)}</strong> and its history? It comes back for as long as the UniFi controller lists it. To stop monitoring the controller, remove it under Settings.`
+          : `Stop monitoring <strong>${esc(ep.hostname)}</strong> and remove its history? Nothing is changed on the device.`;
+        if (await confirmModal('Remove endpoint', text || `Remove <strong>${esc(ep.hostname)}</strong> and its history? If the agent is still installed it will re-enroll as a new endpoint; uninstall it first with <code>ranium-agent uninstall</code>.`, 'Remove', true)) {
           await api('DELETE', `/api/endpoints/${id}`);
           toast('Endpoint removed', 'ok');
           location.hash = '#/endpoints';
@@ -1172,6 +1205,7 @@ function viewEndpoint(el, id) {
     $('#upd-err').innerHTML = e.scan_error ? `<div class="callout" style="margin-bottom:12px"><span><strong>Last scan failed:</strong> ${esc(e.scan_error)}</span></div>` : '';
     const btn = $('[data-act=install-selected]', el);
     btn.disabled = st.selected.size === 0;
+    btn.hidden = !supports(e, 'patch');
     btn.textContent = st.selected.size ? `Install ${st.selected.size} selected` : 'Install selected';
     const rows = visibleUpdates();
     $('#upd-all').checked = rows.length > 0 && rows.every((u) => st.selected.has(u.id));
@@ -1198,25 +1232,39 @@ function viewEndpoint(el, id) {
       el.innerHTML = `<div class="body empty"><strong>${esc(err.message)}</strong><a href="#/endpoints">Back to endpoints</a></div>`;
       throw err;
     }
-    if (!mounted) { mount(); loadCharts(); }
     e.updates = e.updates || []; // omitted from the JSON when empty
     st.ep = e;
+    if (!mounted) { mount(); loadCharts(); }
     const i = e.info, m = e.metrics || {};
     $('#ep-name').textContent = e.hostname;
     $('#ep-status').innerHTML = `${onlinePill(e)} ${e.reboot_required ? `<span class="badge warning">${icon('restart')}Reboot pending</span>` : ''} ${e.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join('')} ${offlineAlertsOff(e)}`;
     $('[data-act=offline_alerts]', el).textContent = `Turn ${e.notify_offline ? 'off' : 'on'} offline alerts`;
-    $('#ep-info').innerHTML = [
+    $$('[data-value]', el).forEach((x) => { x.hidden = lacks(e, x.dataset.value); });
+    $$('#ep-menu [data-act=patch]').forEach((b) => { b.hidden = !supports(e, 'patch'); });
+    $$('#ep-menu [data-act=reboot]').forEach((b) => { b.hidden = !supports(e, 'reboot'); });
+    $('.icon-group [data-act=scan]', el).hidden = !supports(e, 'scan');
+    $('#ep-updates').hidden = !supports(e, 'scan');
+    $('#ep-fs').hidden = lacks(e, 'disks');
+    interfaces?.update(m.interfaces || []);
+    $('#ep-info').innerHTML = (isDevice(e) ? [
+      ['System', osLabel(i)], ['Model', i.model], ['Serial number', i.serial], ['Description', i.platform_family === 'mikrotik' ? '' : i.platform_family],
+      ['CPU', i.cpu_model ? `${i.cpu_model}${i.cpu_cores > 1 ? ` (${i.cpu_cores} cores)` : ''}` : ''], ['Memory', i.mem_total ? fmtBytes(i.mem_total) : ''],
+      ['IP addresses', (i.ips || []).join(', ')], ['Uptime', fmtDuration(m.uptime)],
+      ['Radios', (m.radios || []).map((r) => `${r.band}${r.retries ? ` (${r.retries}% retries)` : ''}`).join(', ')],
+      ['Monitored from', e.relay || 'an agent that was removed'], ['Added', fmtTime(e.first_seen)], ['Last seen', ago(e.last_seen)], ['Endpoint ID', e.id],
+    ].filter(([, v]) => v) : [
       ['OS', osLabel(i)], ['Kernel', i.kernel_version], ['Architecture', i.arch], ['Package manager', i.pkg_manager],
       ['CPU', `${i.cpu_model || '–'}${i.cpu_cores ? ` (${i.cpu_cores} threads)` : ''}`], ['Memory', fmtBytes(i.mem_total)],
       ['IP addresses', (i.ips || []).join(', ') || '–'], ['Uptime', fmtDuration(m.uptime)], ['Agent', `${i.agent_version || '–'}${e.agent_update_available ? ' (update available)' : ''}`],
       ['Enrolled', fmtTime(e.first_seen)], ['Last seen', `${ago(e.last_seen)}`], ['Endpoint ID', e.id],
-    ].map(([k, v]) => `<dt>${k}</dt><dd>${esc(v || '–')}</dd>`).join('');
+    ]).map(([k, v]) => `<dt>${k}</dt><dd>${esc(v || '–')}</dd>`).join('');
     $('[data-act=update_agent]', el).hidden = !e.agent_update_available;
-    $('#proc-toggle').disabled = !e.online && !live.on;
+    if (!isDevice(e)) $('#proc-toggle').disabled = !e.online && !live.on;
     $('#ep-sampled').textContent = m.ts ? `sampled ${ago(m.ts)}` : '';
-    const tiles = [['CPU', fmtPct(m.cpu_percent)], ['Memory', fmtPct(m.mem_percent)], ['Swap', fmtPct(m.swap_percent)],
-      ...(i.os !== 'windows' ? [['Load (1m)', (m.load1 ?? 0).toFixed(2)]] : []), ['Processes', m.procs ?? '–'],
-      ['Net in', fmtRate(m.net_rx_bps)], ['Net out', fmtRate(m.net_tx_bps)]];
+    const tiles = [['CPU', fmtPct(m.cpu_percent), 'cpu'], ['Memory', fmtPct(m.mem_percent), 'mem'], ['Swap', fmtPct(m.swap_percent), 'swap'],
+      ...(i.os !== 'windows' ? [['Load (1m)', (m.load1 ?? 0).toFixed(2), 'load']] : []), ['Processes', m.procs ?? '–', 'procs'],
+      ...(m.clients != null ? [['Clients', m.clients]] : []),
+      ['Net in', fmtRate(m.net_rx_bps), 'net'], ['Net out', fmtRate(m.net_tx_bps), 'net']].filter(([, , key]) => !lacks(e, key));
     const pct = { CPU: m.cpu_percent, Memory: m.mem_percent, Swap: m.swap_percent };
     $('#ep-live').innerHTML = `<div class="strip n${tiles.length}">${tiles.map(([label, value]) => kpiHTML({ label, value, cls: 'compact', tone: { crit: 'critical', warn: 'warning' }[level(pct[label])] || '' })).join('')}</div>`;
     $('#ep-disks').innerHTML = (m.disks || []).length ? `<div class="table-wrap"><table><thead><tr><th>Mount</th><th class="hide-sm">Type</th><th class="right hide-sm">Used</th><th class="right">Size</th><th style="width:40%">Usage</th></tr></thead><tbody>
@@ -1235,6 +1283,7 @@ function viewEndpoint(el, id) {
   };
   const loadCharts = async () => {
     if (!mounted) return;
+    interfaces?.refresh(range).catch(() => {});
     const r = await get(`/api/endpoints/${id}/metrics?range=${range}`);
     const opts = { range, max: 100, unit: '%', height: 150 };
     lineChart($('#c-cpu'), r.points, [{ key: 'cpu', label: 'CPU', color: 'var(--series-1)' }], opts);
@@ -1327,7 +1376,7 @@ function viewEndpoint(el, id) {
 
   const s1 = poller(load, 5000);
   const s2 = poller(loadCharts, 30000);
-  return () => { s1(); s2(); liveStop(); closeMenu(); closeCVEs(); closeSoftware(); document.removeEventListener('visibilitychange', onVisibility); };
+  return () => { s1(); s2(); liveStop(); closeMenu(); closeHardening(); closeCVEs(); closeSoftware(); document.removeEventListener('visibilitychange', onVisibility); };
 }
 
 // ---------------------------------------------------------------- interact
@@ -1444,7 +1493,7 @@ function viewPatches(el) {
     <div class="body">
     <div class="toolbar">
       <input class="search" type="search" placeholder="Search packages, KBs…" id="p-q">
-      <select id="p-pm"><option value="">All package managers</option><option>apt</option><option>dnf</option><option>apk</option><option>windows</option></select>
+      <select id="p-pm"><option value="">All package managers</option><option>apt</option><option>dnf</option><option>apk</option><option>windows</option><option>routeros</option></select>
       <select id="p-rules" aria-label="Patch rules"><option value="">Any rule state</option><option value="held">Held</option><option value="excluded">Excluded</option><option value="approved">Approved</option><option value="free">Not blocked anywhere</option></select>
       <label class="inline"><input type="checkbox" id="p-sec"> Security only</label>
     </div>
@@ -1502,7 +1551,7 @@ function viewPatches(el) {
     $('#r-old').innerHTML = oldAgents.length ? `<div class="callout" style="margin-bottom:12px"><span><strong>${plural(oldAgents.length, 'endpoint')}</strong> covered by these rules run${oldAgents.length === 1 ? 's' : ''} an agent too old to enforce them, so nothing is installed there: ${oldAgents.slice(0, 10).map((e) => `<a href="#/endpoints/${esc(e.id)}">${esc(e.hostname)}</a>`).join(', ')}${oldAgents.length > 10 ? ` and ${oldAgents.length - 10} more` : ''}. <a href="#/settings">Update the agents</a>.</span></div>` : '';
     $('#r-body').innerHTML = rules.length ? rules.map((x) => `<tr>
       <td><strong>${x.kind === 'exclude' ? 'Never install' : `Wait ${plural(x.days, 'day')} before installing`} <span class="mono">${esc(x.pattern)}</span></strong>${x.kind === 'hold' ? `<div class="faint small">Security updates ${x.security_exempt ? 'install without waiting' : 'wait too'}</div>` : ''}</td>
-      <td class="muted hide-sm">${x.tag ? `Tagged ${esc(x.tag)}` : x.os ? `${esc(titleCase(x.os))} endpoints` : 'All endpoints'}</td>
+      <td class="muted hide-sm">${x.tag ? `Tagged ${esc(x.tag)}` : x.os ? `${esc(osName(x.os))} endpoints` : 'All endpoints'}</td>
       <td class="muted hide-sm">${esc(x.note || '')}</td><td class="faint nowrap hide-sm">${ago(x.created_at)}<div class="small">by ${esc(x.created_by)}</div></td>
       <td class="right nowrap"><button class="btn btn-sm btn-row" data-rule-edit="${x.id}" type="button">Edit</button><button class="btn btn-sm btn-ghost btn-danger" data-rule-del="${x.id}" type="button">Delete</button></td></tr>`).join('')
       : '<tr><td colspan="5"><div class="empty"><strong>No patch rules</strong>Deployments and schedules install every update they ask for. Add a rule to exclude packages, or to wait some days before installing new updates.</div></td></tr>';
@@ -1684,7 +1733,7 @@ function viewAction(el, id) {
     $$('#a-filter button').forEach((b) => { $('b', b).textContent = b.dataset.f ? (c[b.dataset.f] || 0) : a.total; });
     $('#a-cancel').hidden = !c.queued && !c.pending;
     $('#a-left').hidden = !a.left_out;
-    $('#a-left').innerHTML = a.left_out ? `<h2>Left out by patch rules</h2><p class="muted">These were available but not installed by this action.</p>${leftOutHTML(a.left_out)}` : '';
+    $('#a-left').innerHTML = a.left_out ? `<h2>Left out</h2><p class="muted">These were available but not installed by this action.</p>${leftOutHTML(a.left_out)}` : '';
     lastJobs = jobs;
     drawJobs(jobs);
   }, 3000);
@@ -1733,6 +1782,10 @@ function viewSettings(el) {
         <form id="s-notif" class="stack"></form>
       </section>
       <section class="section">
+        <div><h2>Network devices</h2><p class="muted">Routers, access points and switches can't run an agent. An agent near them monitors them instead, and they appear under Endpoints.</p></div>
+        <div id="s-connections" class="stack"><div class="muted">Loading…</div></div>
+      </section>
+      <section class="section">
         <div><h2>CVE matching</h2><p class="muted">Lists known vulnerabilities in installed packages, under <a href="#/software/cves">Software</a> and on each endpoint.</p></div>
         <div id="s-advisories" class="stack"></div>
       </section>
@@ -1748,6 +1801,8 @@ function viewSettings(el) {
     drawNotifications(s.notifications);
     stopAdvisories();
     stopAdvisories = mountAdvisorySettings($('#s-advisories'));
+    stopConnections();
+    stopConnections = mountConnections($('#s-connections'));
     loadUpdate();
     $('#s-upd-agents')?.addEventListener('click', () => agentUpdateModal({ target: 'All endpoints', filter: {}, count: s.outdated_agents }));
     $('#s-rotate').addEventListener('click', async () => {
@@ -1764,7 +1819,7 @@ function viewSettings(el) {
       } catch (err) { $('#s-pw-err').textContent = err.message; }
     });
   };
-  let stopUpdate = () => {}, stopAdvisories = () => {};
+  let stopUpdate = () => {}, stopAdvisories = () => {}, stopConnections = () => {};
   const loadUpdate = () => get('/api/server/update').then(drawUpdate).catch((e) => { const box = $('#s-server'); if (box) box.textContent = e.message; });
   const updating = (u) => u.state === 'requested' || u.state === 'running';
   const drawUpdate = (u) => {
@@ -1870,7 +1925,7 @@ function viewSettings(el) {
     });
   };
   get('/api/settings').then(draw).catch((e) => { $('#s-body').textContent = e.message; });
-  return () => { stopUpdate(); stopAdvisories(); };
+  return () => { stopUpdate(); stopAdvisories(); stopConnections(); };
 }
 
 // ---------------------------------------------------------------- boot

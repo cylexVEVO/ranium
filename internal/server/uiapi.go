@@ -58,6 +58,7 @@ func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 		TopMem         []ranked  `json:"top_mem"`
 		TopDisk        []ranked  `json:"top_disk"`
 		RecentActions  []*Action `json:"recent_actions"`
+		Misconfigured  int       `json:"misconfigured"`           // endpoints with critical or high findings
 		ServerUpdate   string    `json:"server_update,omitempty"` // newer release of the server
 	}{Total: len(eps), ServerUpdate: s.upd.available()}
 	plat, pms := map[string]int{}, map[string]int{}
@@ -66,9 +67,15 @@ func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 	for _, e := range eps {
 		if e.Online {
 			out.Online++
-			cpu = append(cpu, ranked{e.ID, e.Hostname, e.Metrics.CPUPercent})
-			mem = append(mem, ranked{e.ID, e.Hostname, e.Metrics.MemPercent})
-			disk = append(disk, ranked{e.ID, e.Hostname, e.Metrics.MaxDiskPercent()})
+			for _, r := range []struct {
+				list  *[]ranked
+				lacks string
+				value float64
+			}{{&cpu, proto.LacksCPU, e.Metrics.CPUPercent}, {&mem, proto.LacksMem, e.Metrics.MemPercent}, {&disk, proto.LacksDisks, e.Metrics.MaxDiskPercent()}} {
+				if !slices.Contains(e.Metrics.Lacks, r.lacks) {
+					*r.list = append(*r.list, ranked{e.ID, e.Hostname, r.value})
+				}
+			}
 		}
 		if e.RebootRequired {
 			out.RebootRequired++
@@ -81,17 +88,23 @@ func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 		}
 		out.TotalUpdates += e.UpdateCount
 		out.SecurityTotal += e.SecurityCount
-		if e.ScannedAt < stale {
+		if e.ScannedAt < stale && e.supports(proto.JobScan) {
 			out.StaleScans++
 		}
 		if e.ScanError != "" {
 			out.ScanErrors++
 		}
 		plat[platformLabel(e.Info)]++
-		pms[orDefault(e.Info.PkgManager, "unknown")]++
+		if !e.isDevice() || e.Info.PkgManager != "" {
+			pms[orDefault(e.Info.PkgManager, "unknown")]++
+		}
 	}
 	out.Platforms, out.PkgManagers = sortNamed(plat), sortNamed(pms)
 	out.TopCPU, out.TopMem, out.TopDisk = top(cpu, 5), top(mem, 5), top(disk, 5)
+	if out.Misconfigured, err = s.st.misconfigured(); err != nil {
+		serverError(w, err)
+		return
+	}
 	if out.RecentActions, err = s.st.Actions(6, ""); err != nil {
 		serverError(w, err)
 		return
@@ -288,7 +301,25 @@ func (s *Server) patchEndpoints(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deleteEndpoint(w http.ResponseWriter, r *http.Request) {
-	if err := s.st.DeleteEndpoint(r.PathValue("id")); err != nil {
+	id := r.PathValue("id")
+	e, err := s.st.Endpoint(id, 0)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		serverError(w, err)
+		return
+	}
+	if e != nil && e.isDevice() {
+		// The connection would bring its only device right back.
+		c, err := s.st.connection(e.ConnectionID)
+		if err == nil && c.Type != proto.ConnUniFi {
+			r.SetPathValue("id", c.ID)
+			s.removeConnection(w, r)
+			return
+		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			serverError(w, err)
+			return
+		}
+	}
+	if err := s.st.DeleteEndpoint(id); err != nil {
 		serverError(w, err)
 		return
 	}
@@ -352,6 +383,9 @@ func (s *Server) patches(w http.ResponseWriter, r *http.Request) {
 	}
 	groups := map[string]*patchGroup{}
 	for _, e := range eps {
+		if !e.supports(proto.JobPatch) {
+			continue // its updates can't be deployed from here
+		}
 		decided := pol.decisions(e)
 		for _, u := range e.Updates {
 			key := e.Info.PkgManager + ":" + u.ID
@@ -554,7 +588,25 @@ func (s *Server) startAction(req createActionReq, user string) (*Action, int, er
 		}
 	}
 
-	expires := map[string]int{proto.JobSensor: 10, proto.JobScan: 60, proto.JobReboot: 60, proto.JobPatch: 24 * 60, proto.JobUpdateAgent: 24 * 60}[req.Kind]
+	// Not everything works on every device. And restarting or updating a router
+	// cuts off what is behind it: that takes choosing it, not "all endpoints".
+	unable, devicesOut := 0, []epRef{}
+	chosen := len(req.EndpointIDs) > 0 || req.Filter.OS != "" || req.Filter.PkgManager != ""
+	targets = slices.DeleteFunc(targets, func(e *Endpoint) bool {
+		if !e.supports(req.Kind) {
+			if req.Kind != proto.JobUpdateAgent { // nobody expects devices to have an agent
+				unable++
+			}
+			return true
+		}
+		if e.isDevice() && !chosen && (req.Kind == proto.JobReboot || req.Kind == proto.JobPatch && e.UpdateCount > 0) {
+			devicesOut = append(devicesOut, epRef{ID: e.ID, Hostname: e.Hostname})
+			return true
+		}
+		return false
+	})
+
+	expires := map[string]int{proto.JobSensor: 10, proto.JobScan: 60, proto.JobReboot: 60, proto.JobPatch: 24 * 60, proto.JobUpdateAgent: 24 * 60, proto.JobHardening: 60}[req.Kind]
 	if req.ExpiresMinutes > 0 {
 		expires = min(req.ExpiresMinutes, 30*24*60)
 	}
@@ -587,6 +639,16 @@ func (s *Server) startAction(req createActionReq, user string) (*Action, int, er
 	case proto.JobScan:
 		label = "Scan for updates"
 		for _, e := range targets {
+			jobs = append(jobs, JobSpec{EndpointID: e.ID, Params: struct{}{}})
+		}
+		params = struct{}{}
+	case proto.JobHardening:
+		label = "Check configuration"
+		for _, e := range targets {
+			if e.Info.Hardening == 0 {
+				skipped++ // the agent is too old
+				continue
+			}
 			jobs = append(jobs, JobSpec{EndpointID: e.ID, Params: struct{}{}})
 		}
 		params = struct{}{}
@@ -627,6 +689,16 @@ func (s *Server) startAction(req createActionReq, user string) (*Action, int, er
 		}
 		if err := checkPatchParams(&p); err != nil {
 			return nil, 0, err
+		}
+		noReboot := false
+		if p.Reboot == proto.RebootNever {
+			targets = slices.DeleteFunc(targets, func(e *Endpoint) bool {
+				if !e.isDevice() || e.UpdateCount == 0 {
+					return false
+				}
+				devicesOut, noReboot = append(devicesOut, epRef{ID: e.ID, Hostname: e.Hostname}), true
+				return true
+			})
 		}
 		switch p.Mode {
 		case proto.PatchAll, proto.PatchSecurity:
@@ -669,6 +741,12 @@ func (s *Server) startAction(req createActionReq, user string) (*Action, int, er
 		// Before planning waves, so that they only count jobs that remain.
 		if jobs, leftOut, err = s.applyPolicy(targets, jobs); err != nil {
 			return nil, 0, err
+		}
+		if len(devicesOut) > 0 {
+			if leftOut == nil {
+				leftOut = &LeftOut{Updates: []*LeftOutUpdate{}, OldAgents: []epRef{}}
+			}
+			leftOut.Devices, leftOut.NoReboot = devicesOut, noReboot
 		}
 		ro, err := patchRolloutParam(req.Params)
 		if err != nil {
@@ -731,11 +809,18 @@ func (s *Server) startAction(req createActionReq, user string) (*Action, int, er
 		msg := "no endpoints match the target"
 		if skipped > 0 && req.Kind == proto.JobUpdateAgent {
 			msg = fmt.Sprintf("all %d targeted agent(s) are up to date", skipped)
+		} else if skipped > 0 && req.Kind == proto.JobHardening {
+			msg = fmt.Sprintf("the agents of all %d targeted endpoint(s) are too old to check the configuration: update them first", skipped)
 		} else if skipped > 0 {
 			msg = fmt.Sprintf("none of the %d targeted endpoint(s) need these updates", skipped)
 		}
-		if leftOut != nil {
+		if unable > 0 && len(targets) == 0 {
+			msg = fmt.Sprintf("this isn't possible on the %d targeted device(s): they don't support it, or their connection is read-only", unable)
+		}
+		if leftOut != nil && len(leftOut.Updates)+len(leftOut.OldAgents) > 0 {
 			msg = "patch rules leave nothing to install: " + leftOut.String()
+		} else if leftOut != nil {
+			msg = "nothing to install: " + leftOut.String()
 		}
 		if busy > 0 {
 			msg += fmt.Sprintf("; %d endpoint(s) still have an earlier one in progress", busy)
@@ -757,7 +842,7 @@ func (s *Server) startAction(req createActionReq, user string) (*Action, int, er
 	a.LeftOut = leftOut
 	if req.preview {
 		a.Total = len(jobs)
-		return a, skipped + busy, nil
+		return a, skipped + busy + unable, nil
 	}
 	if err := s.st.CreateAction(a, jobs); err != nil {
 		return nil, 0, err
@@ -767,21 +852,21 @@ func (s *Server) startAction(req createActionReq, user string) (*Action, int, er
 	}
 	for _, j := range jobs {
 		if !j.Pending {
-			s.hub.notify(j.EndpointID)
+			s.wake(j.EndpointID)
 		}
 	}
 	if _, ok := rolloutOf(a.Params); ok && a.NotBefore <= time.Now().Unix() {
 		// Start the first wave now rather than on the next tick.
 		if woken, err := s.st.AdvanceRollout(a.ID, s.onlineAfter()); err == nil {
 			for _, ep := range woken {
-				s.hub.notify(ep)
+				s.wake(ep)
 			}
 			if fresh, err := s.st.Action(a.ID); err == nil {
 				a.Note = fresh.Note
 			}
 		}
 	}
-	return a, skipped + busy, nil
+	return a, skipped + busy + unable, nil
 }
 
 func actionID(w http.ResponseWriter, r *http.Request) (int64, bool) { return jobID(w, r) }

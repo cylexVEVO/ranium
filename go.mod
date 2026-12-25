@@ -3,6 +3,7 @@ module ranium
 go 1.26.0
 
 require (
+	github.com/gosnmp/gosnmp v1.47.0
 	github.com/kardianos/service v1.3.0
 	github.com/shirou/gopsutil/v4 v4.26.11
 	golang.org/x/crypto v0.62.0

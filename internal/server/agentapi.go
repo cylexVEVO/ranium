@@ -54,6 +54,14 @@ func (s *Server) agentAuth(h http.HandlerFunc) http.HandlerFunc {
 			httpError(w, http.StatusUnauthorized, "invalid token")
 			return
 		}
+		// A relay speaks for the devices behind it, and only for those.
+		if dev := r.Header.Get(proto.DeviceHeader); dev != "" {
+			if s.st.relayOf(dev) != id {
+				httpError(w, http.StatusGone, "no such device")
+				return
+			}
+			id = dev
+		}
 		h(w, r.WithContext(context.WithValue(r.Context(), epKey{}, id)))
 	}
 }
@@ -71,7 +79,7 @@ func (s *Server) agentEnroll(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusForbidden, "invalid enrollment token")
 		return
 	}
-	if len(req.MachineID) < 8 || len(req.MachineID) > 128 {
+	if strings.HasPrefix(req.MachineID, deviceIDPrefix) || len(req.MachineID) < 8 || len(req.MachineID) > 128 {
 		httpError(w, http.StatusBadRequest, "invalid machine id")
 		return
 	}
@@ -87,6 +95,11 @@ func (s *Server) agentCheckin(w http.ResponseWriter, r *http.Request) {
 	var req proto.CheckinRequest
 	if !readJSON(w, r, &req) {
 		return
+	}
+	if r.Header.Get(proto.DeviceHeader) != "" {
+		cleanDevice(&req)
+	} else {
+		req.Info.Supports, req.Metrics.Lacks, req.Metrics.Interfaces = nil, nil, nil
 	}
 	if err := s.st.Checkin(endpointOf(r), req); err != nil {
 		serverError(w, err)
@@ -129,11 +142,12 @@ func (s *Server) agentPoll(w http.ResponseWriter, r *http.Request) {
 		}
 		left := time.Until(deadline)
 		live := s.live.wanted(id)
-		if len(jobs) > 0 || live || left <= 0 {
+		relay := r.URL.Query().Get("relay") == "0" && s.st.hasConnections(id)
+		if len(jobs) > 0 || live || relay || left <= 0 {
 			if jobs == nil {
 				jobs = []proto.Job{}
 			}
-			writeJSON(w, proto.PollResponse{Jobs: jobs, LiveProcesses: live})
+			writeJSON(w, proto.PollResponse{Jobs: jobs, LiveProcesses: live, Relay: relay})
 			return
 		}
 		// Re-check every 5s too, so scheduled actions start when they become due.

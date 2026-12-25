@@ -11,6 +11,7 @@ const (
 	JobSensor = "sensor" // answer a question (run a sensor) and return rows
 	// JobUpdateAgent replaces the agent binary with the one the server serves.
 	JobUpdateAgent = "update_agent"
+	JobHardening   = "hardening" // run the configuration checks and report them
 )
 
 // Job statuses.
@@ -48,11 +49,21 @@ type SystemInfo struct {
 	AgentVersion    string   `json:"agent_version"`
 	AgentSHA256     string   `json:"agent_sha256,omitempty"`
 	PatchPolicy     int      `json:"patch_policy,omitempty"` // PatchPolicyVersion, 0 on older agents
+	Hardening       int      `json:"hardening,omitempty"`    // HardeningVersion, 0 on older agents
 	CPUModel        string   `json:"cpu_model"`
 	CPUCores        int      `json:"cpu_cores"`
 	MemTotal        uint64   `json:"mem_total"`
 	BootTime        int64    `json:"boot_time"`
 	IPs             []string `json:"ips"`
+
+	// Agents that can monitor devices for the server (device.go).
+	Relay    int    `json:"relay,omitempty"`     // RelayVersion, 0 on older agents
+	RelayKey string `json:"relay_key,omitempty"` // public key for sealing credentials
+
+	// Devices monitored through a relay only.
+	Model    string   `json:"model,omitempty"`
+	Serial   string   `json:"serial,omitempty"`
+	Supports []string `json:"supports,omitempty"` // the kinds of jobs that work on it
 }
 
 type DiskUsage struct {
@@ -79,6 +90,12 @@ type Metrics struct {
 	NetTxBps    float64     `json:"net_tx_bps"`
 	Procs       int         `json:"procs"`
 	Uptime      uint64      `json:"uptime"`
+
+	// Devices monitored through a relay only (device.go).
+	Lacks      []string         `json:"lacks,omitempty"` // values the device doesn't provide
+	Interfaces []InterfaceStats `json:"interfaces,omitempty"`
+	Radios     []RadioStats     `json:"radios,omitempty"`
+	Clients    *int             `json:"clients,omitempty"` // connected to an access point or switch
 }
 
 // MaxDiskPercent returns the fullest filesystem's usage.
@@ -137,6 +154,8 @@ type PollResponse struct {
 	Jobs []Job `json:"jobs"`
 	// LiveProcesses asks the agent to start streaming process snapshots.
 	LiveProcesses bool `json:"live_processes,omitempty"`
+	// Relay asks the agent to start polling devices (device.go).
+	Relay bool `json:"relay,omitempty"`
 }
 
 // RolloutParams makes an agent update proceed in waves (action params).
@@ -224,6 +243,9 @@ type PatchParams struct {
 // report none; the server then goes by the job's output.
 type PatchResult struct {
 	Reboot bool `json:"reboot"` // the agent reboots the endpoint right after reporting this
+	// Rebooted means the endpoint restarted during the job and is already back.
+	// Only devices monitored through a relay report it.
+	Rebooted bool `json:"rebooted,omitempty"`
 }
 
 type SensorParams struct {
