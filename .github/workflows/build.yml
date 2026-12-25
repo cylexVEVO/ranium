@@ -57,6 +57,7 @@ jobs:
           path: |
             dist/ranium-server-linux-*
             dist/ranium-agent-*
+            dist/install.sh
             dist/SHA256SUMS
           if-no-files-found: error
 
@@ -79,5 +80,5 @@ jobs:
         run: |
           prerelease=""
           case "$TAG" in *-*) prerelease="--prerelease" ;; esac
-          gh release create "$TAG" dist/* install.sh \
+          gh release create "$TAG" dist/* \
             --title "$TAG" --generate-notes --verify-tag $prerelease

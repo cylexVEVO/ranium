@@ -27,6 +27,9 @@ type Options struct {
 	MetricRetention time.Duration
 	AdminPassword   string // if set, (re)sets the admin password at startup
 	SecureCookies   bool
+	DataDir         string // where update requests go (update.go)
+	UpdateRepo      string // GitHub owner/name to check for releases; empty or "off" disables it
+	UpdaterDir      string // status directory of the update helper; empty if there is none
 }
 
 type Server struct {
@@ -38,6 +41,7 @@ type Server struct {
 	mux   *http.ServeMux
 	fail  failLimiter
 	notif *notifier
+	upd   *updater
 }
 
 func New(st *Store, opt Options) (*Server, error) {
@@ -49,6 +53,10 @@ func New(st *Store, opt Options) (*Server, error) {
 	}
 	s := &Server{st: st, opt: opt, hub: newHub(), live: newLiveHub(), mux: http.NewServeMux(), fail: failLimiter{m: map[string][]time.Time{}}}
 	s.notif = newNotifier(st, opt.PublicURL, s.onlineWindow())
+	var err error
+	if s.upd, err = newUpdater(opt); err != nil {
+		return nil, err
+	}
 	if err := s.bootstrap(); err != nil {
 		return nil, err
 	}
@@ -99,6 +107,7 @@ func (s *Server) RunHousekeeping(ctx context.Context) {
 	go s.runRollouts(ctx)
 	go s.notif.run(ctx)
 	go s.runSchedules(ctx)
+	go s.upd.run(ctx)
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
 	for {
@@ -157,6 +166,9 @@ func (s *Server) routes() {
 	m.HandleFunc("DELETE /api/schedules/{id}", s.ui(s.deleteSchedule))
 	m.HandleFunc("POST /api/schedules/{id}/run", s.ui(s.runScheduleNow))
 	m.HandleFunc("GET /api/jobs/{id}", s.ui(s.getJob))
+	m.HandleFunc("GET /api/server/update", s.ui(s.getUpdate))
+	m.HandleFunc("POST /api/server/update", s.ui(s.startUpdate))
+	m.HandleFunc("POST /api/server/update/check", s.ui(s.checkUpdate))
 	m.HandleFunc("GET /api/settings", s.ui(s.getSettings))
 	m.HandleFunc("POST /api/settings/rotate-enroll-token", s.ui(s.rotateEnrollToken))
 	m.HandleFunc("POST /api/settings/password", s.ui(s.changePassword))

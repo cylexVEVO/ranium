@@ -714,6 +714,7 @@ function viewDashboard(el) {
       $('#d-facts').innerHTML = fact('#/endpoints', `${s.online} of ${s.total}`, 'online')
         + fact('#/patches', s.total_updates, `${s.total_updates === 1 ? 'update' : 'updates'} on ${plural(s.needs_updates, 'endpoint')}`)
         + fact('#/endpoints?filter=reboot', s.reboot_required, 'waiting to reboot')
+        + (s.server_update ? fact('#/settings', esc(s.server_update), 'server update available') : '')
         + fact('#/endpoints', bad, bad ? `scan ${bad === 1 ? 'problem' : 'problems'} (${s.scan_errors} failed, ${s.stale_scans} older than 24h)` : 'scan problems', bad ? 'alert' : '');
       if (!plate.contains(document.activeElement)) drawPlate();
     }
@@ -1440,6 +1441,10 @@ function viewSettings(el) {
         </div>
       </section>
       <section class="section">
+        <div><h2>Server updates</h2><p class="muted">Installs the latest Ranium release on this server. The console is unavailable for a few seconds while it restarts; endpoints reconnect on their own.</p></div>
+        <div id="s-server" class="stack"><div class="muted">Loading…</div></div>
+      </section>
+      <section class="section">
         <div><h2>Enrollment token</h2><p class="muted">Agents present this once to enroll, then receive their own credential. Rotating it blocks new enrollments with the old token; enrolled agents are unaffected.</p></div>
         <div><div class="copy-field"><code>${esc(s.enroll_token)}</code>${copyButton(s.enroll_token)}<button class="btn btn-danger" id="s-rotate" type="button">Rotate…</button></div></div>
       </section>
@@ -1457,6 +1462,7 @@ function viewSettings(el) {
         </form>
       </section>`;
     drawNotifications(s.notifications);
+    loadUpdate();
     $('#s-upd-agents')?.addEventListener('click', () => agentUpdateModal({ target: 'All endpoints', filter: {}, count: s.outdated_agents }));
     $('#s-rotate').addEventListener('click', async () => {
       if (!(await confirmModal('Rotate enrollment token', 'Installers using the current token will stop working.', 'Rotate', true))) return;
@@ -1471,6 +1477,71 @@ function viewSettings(el) {
         e.target.reset(); $('#s-pw-err').textContent = ''; toast('Password updated', 'ok');
       } catch (err) { $('#s-pw-err').textContent = err.message; }
     });
+  };
+  let stopUpdate = () => {};
+  const loadUpdate = () => get('/api/server/update').then(drawUpdate).catch((e) => { const box = $('#s-server'); if (box) box.textContent = e.message; });
+  const updating = (u) => u.state === 'requested' || u.state === 'running';
+  const drawUpdate = (u) => {
+    const box = $('#s-server');
+    if (!box) return;
+    if (updating(u)) { followUpdate(u); return; }
+    const release = `<a href="${esc(u.url)}" target="_blank" rel="noopener">${esc(u.latest)}</a>`;
+    const verdict = u.available ? '' : !u.checks ? 'Checking for updates is turned off.'
+      : !u.latest ? (u.check_error ? '' : 'Not checked yet.')
+        : u.comparable ? 'No newer release is available.' : `This build has no release number to compare. The latest release is ${release}.`;
+    box.innerHTML = `
+      ${u.state === 'failed' ? `<div class="callout"><span><strong>The last update failed.</strong> ${esc(u.message)}</span></div>${u.log ? `<details><summary>Update log</summary><pre class="output">${esc(u.log)}</pre></details>` : ''}` : ''}
+      <dl class="kv">
+        <dt>Installed</dt><dd><code>${esc(u.version)}</code></dd>
+        ${u.available ? `<dt>Available</dt><dd>${release}${u.published_at ? ` <span class="faint">released ${esc(ago(u.published_at))}</span>` : ''}</dd>` : ''}
+      </dl>
+      ${verdict ? `<p class="muted">${verdict}</p>` : ''}
+      ${u.available && !u.can_install ? `<div><div class="field-label">This server can't be updated from the console. Run this on it instead</div><div class="copy-field"><code>${esc(u.command)}</code>${copyButton(u.command)}</div></div>` : ''}
+      <div class="form-error">${u.check_error ? esc(`The last check failed: ${u.check_error}`) : ''}</div>
+      <div class="toolbar" style="margin:0">
+        ${u.available && u.can_install ? `<button class="btn btn-primary" data-update type="button">Update to ${esc(u.latest)}…</button>` : ''}
+        ${u.checks ? '<button class="btn" data-check type="button">Check for updates</button>' : ''}
+        ${u.checked_at ? `<span class="faint small">Checked ${esc(ago(u.checked_at))}</span>` : ''}
+      </div>`;
+    const fail = (e) => { $('.form-error', box).textContent = e.message; };
+    $('[data-check]', box)?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try { drawUpdate(await post('/api/server/update/check')); } catch (err) { fail(err); }
+      btn.disabled = false;
+    });
+    $('[data-update]', box)?.addEventListener('click', async () => {
+      const one = u.agent_jobs === 1;
+      const agents = u.agent_jobs ? `<br><br><strong>${plural(u.agent_jobs, 'agent update')} ${one ? "hasn't" : "haven't"} finished.</strong> The new release brings a new agent build, so ${one ? 'it' : 'they'} will probably fail and need starting again.` : '';
+      if (!(await confirmModal(`Update to ${esc(u.latest)}`, `The server restarts on the new version. If that doesn't start, the current one is put back. Your data and settings are kept.${agents}`, 'Update'))) return;
+      try { drawUpdate(await post('/api/server/update')); } catch (err) { fail(err); }
+    });
+  };
+  // Follow an update through the restart, then load the new console.
+  const followUpdate = (first) => {
+    stopUpdate();
+    $('#s-server').innerHTML = `<div>${icon('busy', 'spin')} <span data-step></span></div><pre class="output" hidden></pre>`;
+    const step = (text) => { const s = $('#s-server [data-step]'); if (s && s.textContent !== text) s.textContent = text; };
+    const show = (u) => {
+      step(u.state === 'requested' ? 'Starting the update…' : 'Installing the update…');
+      const pre = $('#s-server pre');
+      if (pre && u.log) { pre.hidden = false; pre.textContent = u.log; pre.scrollTop = pre.scrollHeight; }
+    };
+    show(first);
+    let gone = false;
+    const stop = poller(async () => {
+      let u;
+      try { u = await get('/api/server/update'); } catch (e) {
+        if (e.message !== 'Signed out') step('Waiting for the server to come back…');
+        return;
+      }
+      if (gone) return;
+      if (u.version !== first.version) { stopUpdate(); location.reload(); return; }
+      if (updating(u)) { show(u); return; }
+      stopUpdate();
+      drawUpdate(u);
+    }, 2000);
+    stopUpdate = () => { gone = true; stop(); };
   };
   const drawNotifications = (n) => {
     const form = $('#s-notif');
@@ -1513,6 +1584,7 @@ function viewSettings(el) {
     });
   };
   get('/api/settings').then(draw).catch((e) => { $('#s-body').textContent = e.message; });
+  return () => stopUpdate();
 }
 
 // ---------------------------------------------------------------- boot

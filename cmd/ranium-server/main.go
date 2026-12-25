@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -34,7 +36,13 @@ func main() {
 	interval := flag.Duration("checkin-interval", 30*time.Second, "agent metrics check-in interval")
 	retention := flag.Duration("metric-retention", 7*24*time.Hour, "how long to keep metric history")
 	secure := flag.Bool("secure-cookies", os.Getenv("RANIUM_SECURE_COOKIES") == "1", "mark session cookies Secure (set when behind a TLS-terminating proxy)")
+	updateRepo := flag.String("update-repo", env("RANIUM_UPDATE_REPO", server.DefaultUpdateRepo), "GitHub repository to check for new releases, or \"off\"")
+	version := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+	if *version {
+		fmt.Println(server.Version)
+		return
+	}
 
 	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
 		log.Fatal(err)
@@ -48,6 +56,7 @@ func main() {
 	srv, err := server.New(st, server.Options{
 		PublicURL: *publicURL, AgentsDir: *agentsDir, CheckinInterval: *interval,
 		MetricRetention: *retention, AdminPassword: *adminPW, SecureCookies: *secure,
+		DataDir: *dataDir, UpdateRepo: *updateRepo, UpdaterDir: os.Getenv("RANIUM_UPDATER_DIR"), // set by install.sh
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -64,11 +73,18 @@ func main() {
 		defer cancel()
 		_ = hs.Shutdown(sctx)
 	}()
-	log.Printf("ranium-server listening on %s (data: %s, agents: %s)", *listen, *dataDir, *agentsDir)
+	ln, err := net.Listen("tcp", *listen)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("ranium-server %s listening on %s (data: %s, agents: %s)", server.Version, *listen, *dataDir, *agentsDir)
+	// Serving fails at once if the certificate is unusable, so wait a moment
+	// before reporting that this version works.
+	time.AfterFunc(2*time.Second, srv.Ready)
 	if *tlsCert != "" {
-		err = hs.ListenAndServeTLS(*tlsCert, *tlsKey)
+		err = hs.ServeTLS(ln, *tlsCert, *tlsKey)
 	} else {
-		err = hs.ListenAndServe()
+		err = hs.Serve(ln)
 	}
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
