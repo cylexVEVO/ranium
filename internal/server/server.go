@@ -30,6 +30,7 @@ type Options struct {
 	DataDir         string // where update requests go (update.go)
 	UpdateRepo      string // GitHub owner/name to check for releases; empty or "off" disables it
 	UpdaterDir      string // status directory of the update helper; empty if there is none
+	AdvisoryURL     string // where to download security advisories; empty for OSV.dev
 }
 
 type Server struct {
@@ -43,6 +44,8 @@ type Server struct {
 	fail  failLimiter
 	notif *notifier
 	upd   *updater
+	adv   *advisories
+	vulns *vulnMatcher
 }
 
 func New(st *Store, opt Options) (*Server, error) {
@@ -56,6 +59,13 @@ func New(st *Store, opt Options) (*Server, error) {
 	s.notif = newNotifier(st, opt.PublicURL, s.onlineWindow())
 	var err error
 	if s.upd, err = newUpdater(opt); err != nil {
+		return nil, err
+	}
+	if s.adv, err = newAdvisories(opt); err != nil {
+		return nil, err
+	}
+	s.vulns = newVulnMatcher(st, s.adv)
+	if err := s.openAdvisories(); err != nil {
 		return nil, err
 	}
 	if err := s.bootstrap(); err != nil {
@@ -110,6 +120,8 @@ func (s *Server) RunHousekeeping(ctx context.Context) {
 	go s.runSchedules(ctx)
 	go s.upd.run(ctx)
 	go s.maintainSeen(ctx)
+	go s.adv.run(ctx, s.vulns.wanted)
+	go s.vulns.run(ctx)
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
 	for {
@@ -130,6 +142,7 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/agent/enroll", s.agentEnroll)
 	m.HandleFunc("POST /api/agent/checkin", s.agentAuth(s.agentCheckin))
 	m.HandleFunc("POST /api/agent/inventory", s.agentAuth(s.agentInventory))
+	m.HandleFunc("POST /api/agent/software", s.agentAuth(s.agentSoftware))
 	m.HandleFunc("GET /api/agent/poll", s.agentAuth(s.agentPoll))
 	m.HandleFunc("POST /api/agent/jobs/{id}/progress", s.agentAuth(s.agentJobProgress))
 	m.HandleFunc("POST /api/agent/jobs/{id}/result", s.agentAuth(s.agentJobResult))
@@ -155,6 +168,15 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/endpoints/{id}/processes", s.ui(s.getProcesses))
 	m.HandleFunc("POST /api/endpoints/{id}/processes", s.ui(s.startProcesses))
 	m.HandleFunc("DELETE /api/endpoints/{id}/processes", s.ui(s.stopProcesses))
+	m.HandleFunc("GET /api/endpoints/{id}/software", s.ui(s.endpointSoftware))
+	m.HandleFunc("GET /api/software", s.ui(s.listSoftware))
+	m.HandleFunc("GET /api/endpoints/{id}/vulnerabilities", s.ui(s.endpointVulns))
+	m.HandleFunc("GET /api/vulnerabilities", s.ui(s.listVulns))
+	m.HandleFunc("GET /api/vulnerabilities/{cve}", s.ui(s.vulnDetail))
+	m.HandleFunc("GET /api/settings/advisories", s.ui(s.getAdvisories))
+	m.HandleFunc("PUT /api/settings/advisories", s.ui(s.putAdvisories))
+	m.HandleFunc("POST /api/settings/advisories/refresh", s.ui(s.refreshAdvisories))
+	m.HandleFunc("GET /api/software/detail", s.ui(s.softwareDetail))
 	m.HandleFunc("GET /api/patches", s.ui(s.patches))
 	m.HandleFunc("GET /api/patch-rules", s.ui(s.listRules))
 	m.HandleFunc("POST /api/patch-rules", s.ui(s.saveRule))

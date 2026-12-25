@@ -1,5 +1,7 @@
 // Ranium console — dependency-free SPA.
 import { lineChart } from './chart.js';
+import { softwareViews } from './software.js';
+import { vulnViews } from './vulns.js';
 
 // ---------------------------------------------------------------- utilities
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -706,6 +708,8 @@ function tagsModal(endpoints, onDone) {
 
 // ---------------------------------------------------------------- router
 let current = null; // { cleanup }
+const { tabs, viewCVEs, viewCVE, mountEndpointCVEs, mountAdvisorySettings } = vulnViews({ $, esc, get, api, post, ago, fmtTime, plural: (...a) => plural(...a), poller, toast, confirmModal });
+const { viewSoftware, viewSoftwareDetail, mountEndpointSoftware } = softwareViews({ tabs, $, esc, get, ago, fmtTime, plural: (...a) => plural(...a), onlinePill, poller, toast });
 const routes = [
   [/^\/?$/, 'dashboard', viewDashboard],
   [/^\/endpoints\/?$/, 'endpoints', viewEndpoints],
@@ -713,6 +717,10 @@ const routes = [
   [/^\/interact\/?$/, 'interact', viewInteract],
   [/^\/interact\/(\d+)$/, 'interact', viewInteract],
   [/^\/patches\/?$/, 'patches', viewPatches],
+  [/^\/software\/?$/, 'software', viewSoftware],
+  [/^\/software\/cves$/, 'software', viewCVEs],
+  [/^\/cves\/(CVE-[\d-]+)$/, 'software', viewCVE],
+  [/^\/software\/([^/]+)\/([^/]+)$/, 'software', viewSoftwareDetail],
   [/^\/schedules\/?$/, 'schedules', viewSchedules],
   [/^\/actions\/?$/, 'actions', viewActions],
   [/^\/actions\/(\d+)$/, 'actions', viewAction],
@@ -1013,7 +1021,7 @@ function viewEndpoint(el, id) {
   let range = 3600;
   const st = { ep: null, selected: new Set(), updFilter: '' };
   el.innerHTML = '<div class="band"><h1>&nbsp;</h1></div>';
-  let mounted = false, closeMenu = () => {};
+  let mounted = false, closeMenu = () => {}, closeSoftware = () => {}, closeCVEs = () => {};
 
   const mount = () => {
     el.innerHTML = `
@@ -1056,9 +1064,13 @@ function viewEndpoint(el, id) {
         <div id="upd-err"></div>
         <div class="table-wrap"><table><thead><tr><th class="check"><input type="checkbox" id="upd-all" aria-label="Select all updates"></th><th>Update</th><th class="hide-sm">Installed</th><th>Available</th><th>Severity</th><th class="hide-sm">Source</th></tr></thead><tbody id="upd-body"></tbody></table></div></div>
       <div class="panel"><h2>Recent jobs</h2><div class="table-wrap"><table><thead><tr><th>Action</th><th>Status</th><th>Started</th><th class="hide-sm">Duration</th><th></th></tr></thead><tbody id="ep-jobs"></tbody></table></div></div>
+      <div class="panel" id="ep-cves"></div>
+      <div class="panel" id="ep-software"></div>
       </div>`;
     mounted = true;
     closeMenu = initMenu($('#ep-menu'));
+    closeCVEs = mountEndpointCVEs($('#ep-cves'), id);
+    closeSoftware = mountEndpointSoftware($('#ep-software'), id);
     renderProcs();
     $('#proc-toggle').addEventListener('click', () => (live.on ? liveStop() : liveStart()));
     $('#proc-q').addEventListener('input', (e) => { live.q = e.target.value.toLowerCase(); renderProcs(); });
@@ -1276,7 +1288,7 @@ function viewEndpoint(el, id) {
 
   const s1 = poller(load, 5000);
   const s2 = poller(loadCharts, 30000);
-  return () => { s1(); s2(); liveStop(); closeMenu(); document.removeEventListener('visibilitychange', onVisibility); };
+  return () => { s1(); s2(); liveStop(); closeMenu(); closeCVEs(); closeSoftware(); document.removeEventListener('visibilitychange', onVisibility); };
 }
 
 // ---------------------------------------------------------------- interact
@@ -1682,6 +1694,10 @@ function viewSettings(el) {
         <form id="s-notif" class="stack"></form>
       </section>
       <section class="section">
+        <div><h2>CVE matching</h2><p class="muted">Lists known vulnerabilities in installed packages, under <a href="#/software/cves">Software</a> and on each endpoint.</p></div>
+        <div id="s-advisories" class="stack"></div>
+      </section>
+      <section class="section">
         <div><h2>Admin password</h2><p class="muted">At least 8 characters.</p></div>
         <form id="s-pw" class="stack pw-form">
           <label>Current password<input type="password" name="current" autocomplete="current-password" required></label>
@@ -1691,6 +1707,8 @@ function viewSettings(el) {
         </form>
       </section>`;
     drawNotifications(s.notifications);
+    stopAdvisories();
+    stopAdvisories = mountAdvisorySettings($('#s-advisories'));
     loadUpdate();
     $('#s-upd-agents')?.addEventListener('click', () => agentUpdateModal({ target: 'All endpoints', filter: {}, count: s.outdated_agents }));
     $('#s-rotate').addEventListener('click', async () => {
@@ -1707,7 +1725,7 @@ function viewSettings(el) {
       } catch (err) { $('#s-pw-err').textContent = err.message; }
     });
   };
-  let stopUpdate = () => {};
+  let stopUpdate = () => {}, stopAdvisories = () => {};
   const loadUpdate = () => get('/api/server/update').then(drawUpdate).catch((e) => { const box = $('#s-server'); if (box) box.textContent = e.message; });
   const updating = (u) => u.state === 'requested' || u.state === 'running';
   const drawUpdate = (u) => {
@@ -1813,7 +1831,7 @@ function viewSettings(el) {
     });
   };
   get('/api/settings').then(draw).catch((e) => { $('#s-body').textContent = e.message; });
-  return () => stopUpdate();
+  return () => { stopUpdate(); stopAdvisories(); };
 }
 
 // ---------------------------------------------------------------- boot

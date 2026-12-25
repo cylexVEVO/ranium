@@ -95,10 +95,14 @@ func (m Metrics) MaxDiskPercent() float64 {
 type CheckinRequest struct {
 	Info    SystemInfo `json:"info"`
 	Metrics Metrics    `json:"metrics"`
+	// Software is missing from older agents and until the first collection.
+	Software *SoftwareStatus `json:"software,omitempty"`
 }
 
 type CheckinResponse struct {
 	CheckinInterval int `json:"checkin_interval"` // seconds
+	// WantSoftware asks for a full software report. Older servers never set it.
+	WantSoftware bool `json:"want_software,omitempty"`
 }
 
 // Update is a single available software update.

@@ -105,7 +105,8 @@ CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, username TEXT 
 
 type Store struct {
 	db     *sql.DB
-	opened int64 // when this server started; agents couldn't check in before
+	opened int64         // when this server started; agents couldn't check in before
+	sw     softwareIndex // software.go
 }
 
 func OpenStore(path string) (*Store, error) {
@@ -114,7 +115,7 @@ func OpenStore(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1) // SQLite: serialize writers, avoids SQLITE_BUSY
-	if _, err := db.Exec(schema); err != nil {
+	if _, err := db.Exec(schema + softwareSchema); err != nil {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 	for _, c := range []struct{ table, col, def string }{
@@ -142,6 +143,9 @@ func OpenStore(path string) (*Store, error) {
 	st := &Store{db: db, opened: now()}
 	if err := st.refreshSeen(); err != nil {
 		return nil, fmt.Errorf("record known updates: %w", err)
+	}
+	if err := st.loadSoftware(); err != nil {
+		return nil, fmt.Errorf("load software inventory: %w", err)
 	}
 	return st, nil
 }
@@ -367,17 +371,23 @@ func (s *Store) SetTags(id string, tags []string) error {
 }
 
 func (s *Store) DeleteEndpoint(id string) error {
+	s.sw.mu.Lock() // before the connection, as in SaveSoftware
+	defer s.sw.mu.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for _, q := range []string{`DELETE FROM endpoints WHERE id=?`, `DELETE FROM metrics WHERE endpoint_id=?`, `DELETE FROM jobs WHERE endpoint_id=?`} {
+	for _, q := range []string{`DELETE FROM endpoints WHERE id=?`, `DELETE FROM metrics WHERE endpoint_id=?`, `DELETE FROM jobs WHERE endpoint_id=?`, `DELETE FROM software_hosts WHERE endpoint_id=?`} {
 		if _, err := tx.Exec(q, id); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.sw.forget(id)
+	return nil
 }
 
 type MetricPoint struct {
@@ -737,5 +747,5 @@ func (s *Store) Housekeep(metricRetention time.Duration) error {
 			return err
 		}
 	}
-	return nil
+	return s.pruneSoftware()
 }

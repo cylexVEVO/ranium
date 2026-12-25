@@ -92,7 +92,12 @@ func (s *Server) agentCheckin(w http.ResponseWriter, r *http.Request) {
 		serverError(w, err)
 		return
 	}
-	writeJSON(w, proto.CheckinResponse{CheckinInterval: int(s.opt.CheckinInterval.Seconds())})
+	want, err := s.st.WantSoftware(endpointOf(r), req.Software)
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	writeJSON(w, proto.CheckinResponse{CheckinInterval: int(s.opt.CheckinInterval.Seconds()), WantSoftware: want})
 }
 
 func (s *Server) agentInventory(w http.ResponseWriter, r *http.Request) {

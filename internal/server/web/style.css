@@ -56,6 +56,12 @@ code, .mono { font-family: var(--mono); font-size: 13px; }
 .faint { color: var(--text-3); }
 .good-text { color: var(--accent); }
 .nowrap { white-space: nowrap; }
+.wrap { overflow-wrap: anywhere; }
+.clip { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; min-width: 200px; }
+.cv-cover { margin-bottom: 18px; }
+.cv-cover summary { cursor: pointer; }
+.cv-tools:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.cd-summary { max-width: 90ch; margin-top: 0; }
 .num { font-variant-numeric: tabular-nums; }
 .right { text-align: right; }
 .spacer { flex: 1; }
@@ -167,9 +173,9 @@ td .btn-row { margin: -4px 0; }
 .menu button:hover, .menu button:focus-visible { background: var(--surface-3); outline-offset: -2px; }
 .menu hr { margin: 5px 0; border: 0; border-top: 1px solid var(--border-strong); }
 .seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: var(--radius); background: var(--surface-3); max-width: 100%; overflow-x: auto; }
-.seg button { border: 0; border-radius: var(--radius); background: transparent; color: var(--text-2); font: inherit; font-size: 13px; font-weight: 500; padding: 3px 11px; cursor: pointer; white-space: nowrap; }
-.seg button:hover { color: var(--text); }
-.seg button.on { background: var(--surface); color: var(--text); }
+.seg button, .seg a { border: 0; border-radius: var(--radius); background: transparent; color: var(--text-2); font: inherit; font-size: 13px; font-weight: 500; padding: 3px 11px; cursor: pointer; white-space: nowrap; }
+.seg button:hover, .seg a:hover { color: var(--text); }
+.seg button.on, .seg a.on { background: var(--surface); color: var(--text); }
 .seg button b { font-weight: 400; color: var(--text-3); margin-left: 4px; font-variant-numeric: tabular-nums; }
 input, select, textarea { font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--radius); height: 34px; padding: 0 10px; min-width: 0; }
 input::placeholder { color: var(--text-3); opacity: 1; }
@@ -402,6 +408,10 @@ pre.output { margin: 0; background: #101010; color: #dedede; border: 1px solid v
   .hide-md { display: none; }
   .mast-foot span { display: none; }
   .strip-row { grid-template-columns: 90px minmax(0, 1fr) 150px; gap: 0 18px; }
+}
+@media (max-width: 920px) {
+  .mast { gap: 24px; }
+  .nav-list { gap: 17px; }
 }
 @media (max-width: 800px) {
   :root { --pad: 16px; }
