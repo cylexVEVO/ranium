@@ -6,6 +6,7 @@ package vercmp
 
 import (
 	"cmp"
+	"regexp"
 	"strings"
 )
 
@@ -42,6 +43,23 @@ func splitRevision(v string) (version, revision string) {
 		return v[:i], v[i+1:]
 	}
 	return v, ""
+}
+
+var patchRe = regexp.MustCompile(`_p(\d)`)
+
+var repackRe = regexp.MustCompile(`[+~.-](dfsg|ds|repack)[\d.+~]*$`)
+
+// Upstream returns the version of the software itself, without the epoch, the
+// revision and marks such as "+dfsg" that packagers add. It can be compared
+// across distributions.
+func Upstream(v string) string {
+	_, v = splitEpoch(v)
+	v, _ = splitRevision(v)
+	if _, really, ok := strings.Cut(v, "+really"); ok {
+		v = really // 1.3.dfsg+really1.3.1 undoes an upgrade without an epoch
+	}
+	v = patchRe.ReplaceAllString(v, "p$1")                             // Alpine: 9.9_p2 for 9.9p2
+	return strings.TrimSuffix(repackRe.ReplaceAllString(v, ""), "esr") // Debian: 128.3.0esr
 }
 
 // --- dpkg -------------------------------------------------------------------

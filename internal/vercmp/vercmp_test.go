@@ -190,3 +190,22 @@ func TestAPK(t *testing.T) {
 	99999999999999999999999 < 100000000000000000000000
 	`)
 }
+
+func TestUpstream(t *testing.T) {
+	for v, want := range map[string]string{
+		"1:3.0.7-25.el9_3":                "3.0.7",
+		"3.0.13-0ubuntu3.5":               "3.0.13",
+		"3.3.3-r0":                        "3.3.3",
+		"2.1.0+ds1-3":                     "2.1.0",
+		"1:1.2.13.dfsg-1":                 "1.2.13",
+		"1:1.3.dfsg+really1.3.1-1ubuntu1": "1.3.1",
+		"9.6p1":                           "9.6p1",
+		"9.6_p1-r2":                       "9.6p1",
+		"128.3.0esr-1~deb12u1":            "128.3.0",
+		"":                                "",
+	} {
+		if got := Upstream(v); got != want {
+			t.Errorf("%s: got %s, want %s", v, got, want)
+		}
+	}
+}

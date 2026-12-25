@@ -42,7 +42,8 @@ const DefaultAdvisoryURL = "https://osv-vulnerabilities.storage.googleapis.com"
 
 const (
 	advisoriesFile    = "advisories.db"
-	advisoriesSetting = "advisories" // "on" if turned on
+	advisoriesSetting = "advisories"  // "on" if turned on
+	likelySetting     = "likely_cves" // "off" if turned off
 
 	advisoryEvery = 24 * time.Hour
 	advisoryRetry = time.Hour
