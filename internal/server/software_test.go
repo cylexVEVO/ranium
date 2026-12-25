@@ -21,7 +21,7 @@ func pkg(name, version, source string) proto.Software {
 
 func saveSoftware(t *testing.T, s *Server, id, platform, version string, items ...proto.Software) {
 	t.Helper()
-	kind := map[string]string{"alpine": proto.SoftwareAPK, "rocky": proto.SoftwareRPM, "almalinux": proto.SoftwareRPM, "fedora": proto.SoftwareRPM, "windows": proto.SoftwareWindows}[platform]
+	kind := map[string]string{"alpine": proto.SoftwareAPK, "rocky": proto.SoftwareRPM, "almalinux": proto.SoftwareRPM, "fedora": proto.SoftwareRPM, "redhat": proto.SoftwareRPM, "windows": proto.SoftwareWindows}[platform]
 	if kind == "" {
 		kind = proto.SoftwareDeb
 	}

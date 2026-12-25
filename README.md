@@ -14,7 +14,7 @@ Endpoint monitoring and patch management, in the spirit of Tanium: a central ser
 - **Software inventory:** what is installed where, including on endpoints that are offline. The Software page lists every package and program with its versions and endpoint counts. Search by name and version, such as `openssl 3.0`, and open a result to see the endpoints. Each endpoint's page has its own list and says when it was collected.
   - Covers dpkg, rpm and apk packages, and Windows programs installed for all users.
   - Agents collect the list on start, every hour and after patching, and send it only when it has changed or the server doesn't have it.
-- **CVE matching (off by default):** lists known vulnerabilities in installed packages, with severity, affected endpoints and the fixed version if there is one, across the fleet and per endpoint. See [CVE matching](#cve-matching).
+- **CVE matching (off by default):** lists known vulnerabilities in installed packages, with severity, affected endpoints and the fixed version if there is one, across the fleet and per endpoint. Endpoints without advisories of their own show likely CVEs. See [CVE matching](#cve-matching).
 - **Hardening:** finds settings that weaken an endpoint's security, such as SSH logins with a password, a firewall that is off or files that any user can change. Each finding says what was found, why it matters and how to fix it, and can be accepted as a known risk. See [Hardening](#hardening).
 - **Interact (questions):** ask every endpoint, or a filtered set, a question and get grouped answers in about a second. Examples: installed version of a package, matching packages, service status, listening ports, top processes, logged-in users, file exists, file SHA-256, reboot pending, uptime.
 - **Patching:**
@@ -236,14 +236,15 @@ Turn it on under **Settings → CVE matching**. The server then downloads the di
 | Debian 12 and later | Yes, including CVEs without a fix |
 | Alpine, AlmaLinux, Rocky Linux | Yes, but only CVEs that the distribution has fixed. It doesn't publish the others |
 | Releases past their end of life | Older CVEs only, with a warning |
-| Fedora, and testing or rolling releases such as Debian sid and Alpine edge | No: there are no advisories for them |
-| Red Hat Enterprise Linux | No: advisories are per product stream, which can't be told from the installed packages |
+| Fedora, and testing or rolling releases such as Debian sid and Alpine edge | Only [likely CVEs](#likely-cves): there are no advisories for them |
+| Red Hat Enterprise Linux | Only [likely CVEs](#likely-cves): advisories are per product stream, which can't be told from the installed packages |
 | Windows | No: matching programs to CVEs by name would be guesswork. Windows Update still reports missing security updates |
 
 Anything not covered is shown as *not covered*, never as having no vulnerabilities.
 
 - **Matching** uses the distribution's advisories and version ordering, so a backported fix counts as fixed even though the upstream version looks old.
 - **Severity** is the distribution's own rating if it has one, and otherwise the CVSS 3 score. CVEs that only have a CVSS 4 score, or none, are *not rated*. AlmaLinux and Rocky Linux rate an advisory as a whole, so all its CVEs share that rating.
+- **Group by package** lists each source package with its number of CVEs instead, in the CVE list and on each endpoint. Click one to see its CVEs.
 - **Downloads:** only for distributions your endpoints run. The first one is about 1 GB for Ubuntu, 100 MB for Debian and 10 MB for each of the others. It is unpacked as it arrives, not stored; what is kept takes about 100 MB for everything. After that the server checks once a day and downloads only the records that changed.
 - **Failures:** Settings shows when each distribution was last refreshed and any error. The previous data stays in use, and the server tries again every hour.
 - **Without internet access**, copy `<distribution>/all.zip` from `https://osv-vulnerabilities.storage.googleapis.com` for `Alpine`, `AlmaLinux`, `Rocky Linux`, `Debian` and `Ubuntu` to an internal web server, and set `--advisory-url` to it. The web server must support range requests and send an `ETag`, as nginx and Apache do.
@@ -252,6 +253,19 @@ Anything not covered is shown as *not covered*, never as having no vulnerabiliti
   - Packages from other vendors are left out on AlmaLinux and Rocky Linux, and counted on the endpoint's page. dpkg doesn't record where a package came from, so a package from a PPA or another repository is matched as if it were the distribution's.
   - Ubuntu's FIPS packages aren't covered.
 - Turning it off deletes the downloaded data.
+
+### Likely CVEs
+
+An endpoint that isn't covered is compared with the advisories of the distributions your other endpoints run. If one of those has shipped the same version of a package and lists a CVE for it, the CVE is marked *likely*, with the name of that distribution. This is on by default once CVE matching is, and can be turned off under **Settings → CVE matching**.
+
+- "Same version" means the upstream version, such as 3.0.13, of the same package. Common packages that distributions name differently, such as `apache2` and `httpd`, are recognized; the list is in `internal/server/pkgnames.go`. Others aren't found.
+- Kernels are matched too (`linux`, `kernel`, `linux-lts`), if both are at the same point release, such as 6.12.48. The kernels of RHEL and Ubuntu always say x.y.0, whatever they contain, so they are only compared with close relatives.
+- Distributions list thousands of CVEs for a kernel, so the likely ones are summed up in one line, in the CVE list and on each endpoint. *Show* lists them, and so does a search.
+- Close relatives, such as RHEL and AlmaLinux 9, or Linux Mint and Ubuntu, number their builds alike. Then the whole version is compared, so a build that has the fix isn't listed, and more distant distributions aren't used for that package.
+- Between other distributions this can be wrong: they often fix a CVE without changing the upstream version. Check the distribution's own security pages.
+- A fix in a distribution's first package of an upstream version, such as 6.12.48-1, is taken to have come with that version, so other builds of 6.12.48 aren't listed. Now and then the distribution added the patch itself, and then a real CVE is missed.
+- Likely CVEs are never counted as confirmed, and don't say that an update is available.
+- It needs at least one covered endpoint, since only those distributions' advisories are downloaded. Windows is left out.
 
 ## Hardening
 

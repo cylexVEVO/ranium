@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ranium/internal/proto"
@@ -30,6 +31,7 @@ type targetKey struct {
 	pkg     string // as the source names it
 	version string
 	module  string
+	likely  string // kind of a package from another distribution, see likely.go
 }
 
 type finding struct {
@@ -97,7 +99,6 @@ func evaluate(k targetKey, rows []advisoryRow) []finding {
 // says "no fix" where only the second has one, so a version that either of
 // them calls fixed is fixed.
 func evaluateRecord(k targetKey, rows []advisoryRow) (hit advisoryRow, fixed string, pro, ok bool) {
-	compare := k.source.compare
 	var affected, patched [2]bool
 	for _, r := range rows {
 		if (r.module == "") != (k.module == "") || r.module != "" && !slices.Contains(strings.Fields(r.module), k.module) {
@@ -107,14 +108,14 @@ func evaluateRecord(k targetKey, rows []advisoryRow) (hit advisoryRow, fixed str
 		if r.pro {
 			list = 1
 		}
-		if r.introduced != "" && compare(k.version, r.introduced) < 0 {
+		if r.introduced != "" && k.compare(r.introduced) < 0 {
 			continue
 		}
-		if r.fixed != "" && compare(k.version, r.fixed) >= 0 {
+		if r.fixed != "" && k.hasFix(r.fixed) {
 			patched[list] = true
 			continue
 		}
-		if r.last != "" && compare(k.version, r.last) > 0 {
+		if r.last != "" && k.compare(r.last) > 0 {
 			continue
 		}
 		affected[list] = true
@@ -224,14 +225,22 @@ type reportTarget struct {
 	findings []finding
 	hosts    bitset
 	names    []string // installed packages
+	group    string   // their source package
+	kernel   bool     // a likely match of the kernel, or of what is built with it
 }
+
+// canFix tells whether updating the package is known to get rid of a finding.
+func (t *reportTarget) canFix(f finding) bool { return t.likely == "" && f.canFix() }
 
 type reportCVE struct {
 	*cveInfo
+	kernel    bool // nothing but a likely match of the kernel
 	severity  uint8
-	record    int64 // one that describes it
-	endpoints int
+	record    int64    // one that describes it
+	endpoints int      // known to be affected
+	likely    int      // others that likely are
 	packages  []string // as the advisories name them
+	sources   []string // the source packages installed
 	fixable   bool     // on some endpoint, by updating
 }
 
@@ -239,16 +248,18 @@ type reportHost struct {
 	coverage
 	label     string // distribution and release
 	slot      int
-	counts    [sevCount]int
+	counts    [sevCount]int // likely CVEs, also of the kernel, if there are no advisories for it
 	fixable   int
 	uncovered int // packages from elsewhere
 }
 
 type vulnReport struct {
 	gen, version uint64
+	noLikely     bool
+	kernelHosts  int // endpoints with likely CVEs of the kernel
 	builtAt      int64
-	cves         []*reportCVE // worst first
-	targets      []*reportTarget
+	cves         []*reportCVE    // worst first
+	targets      []*reportTarget // likely ones last
 	hosts        map[string]*reportHost
 	slots        []string // endpoint ids
 }
@@ -257,10 +268,13 @@ type vulnMatcher struct {
 	st  *Store
 	adv *advisories
 
-	buildMu sync.Mutex // guards what follows
-	version uint64
-	cves    map[string]*cveInfo
-	cache   map[targetKey][]finding
+	noLikely atomic.Bool // turned off in the settings
+
+	buildMu   sync.Mutex // guards what follows
+	version   uint64
+	cves      map[string]*cveInfo
+	cache     map[targetKey][]finding
+	published map[pkgKey]buildSet
 
 	mu     sync.RWMutex
 	report *vulnReport // nil: turned off or not built yet
@@ -311,26 +325,34 @@ func (m *vulnMatcher) update() error {
 	m.st.sw.mu.RLock()
 	gen := m.st.sw.gen
 	m.st.sw.mu.RUnlock()
+	noLikely := m.noLikely.Load()
 	old := m.current()
 	if db == nil {
 		if old != nil {
-			m.cache, m.cves = nil, nil
+			m.cache, m.cves, m.published = nil, nil, nil
 			m.publish(nil)
 		}
 		return nil
 	}
-	if old != nil && old.gen == gen && old.version == version {
+	if old != nil && old.gen == gen && old.version == version && old.noLikely == noLikely {
 		return nil
 	}
 	if m.cache == nil || m.version != version {
-		m.cache, m.cves, m.version = map[targetKey][]finding{}, map[string]*cveInfo{}, version
+		m.cache, m.cves, m.published, m.version = map[targetKey][]finding{}, map[string]*cveInfo{}, map[pkgKey]buildSet{}, version
 	}
 	data, err := loadAdvisoryIndex(db)
 	if err != nil {
 		return err
 	}
-	r := &vulnReport{version: version, builtAt: now(), hosts: map[string]*reportHost{}}
-	targets := m.collect(r, data)
+	r := &vulnReport{version: version, noLikely: noLikely, builtAt: now(), hosts: map[string]*reportHost{}}
+	targets, uncovered := m.collect(r, data)
+	if !noLikely {
+		likely, err := m.findLikely(db, data, targets, uncovered)
+		if err != nil {
+			return err
+		}
+		targets = append(targets, likely...)
+	}
 	if err := m.evaluateAll(db, data, targets); err != nil {
 		return err
 	}
@@ -430,8 +452,8 @@ func (ix *advisoryIndex) coverage(src *advisorySource, release string) coverage 
 }
 
 // collect works out the coverage of every endpoint and which targets there
-// are.
-func (m *vulnMatcher) collect(r *vulnReport, ix *advisoryIndex) []*reportTarget {
+// are. It also returns the packages of endpoints without advisories.
+func (m *vulnMatcher) collect(r *vulnReport, ix *advisoryIndex) ([]*reportTarget, []uncoveredItem) {
 	type group struct {
 		src     *advisorySource
 		release string
@@ -448,6 +470,7 @@ func (m *vulnMatcher) collect(r *vulnReport, ix *advisoryIndex) []*reportTarget 
 	r.slots = make([]string, len(x.slots))
 	groups := map[groupKey]*group{}
 	bySlot := make([]*reportHost, len(x.slots))
+	var without bitset
 	for id, h := range x.hosts {
 		src, release, reason := sourceFor(h)
 		rh := &reportHost{coverage: coverage{coverNone, reason}, slot: h.slot, label: strings.TrimSpace(h.Platform + " " + h.PlatformVersion)}
@@ -462,10 +485,17 @@ func (m *vulnMatcher) collect(r *vulnReport, ix *advisoryIndex) []*reportTarget 
 				g.hosts.set(h.slot)
 			}
 		}
+		if rh.Status == coverNone && h.Kind != proto.SoftwareWindows {
+			without.set(h.slot)
+		}
 		r.hosts[id], r.slots[h.slot], bySlot[h.slot] = rh, id, rh
 	}
 	targets := map[targetKey]*reportTarget{}
+	var uncovered []uncoveredItem
 	for _, it := range x.items {
+		if hosts := it.hosts.and(without); hosts != nil {
+			uncovered = append(uncovered, uncoveredItem{it, hosts})
+		}
 		for _, g := range groups {
 			if g.src.kind != it.kind {
 				continue
@@ -484,7 +514,7 @@ func (m *vulnMatcher) collect(r *vulnReport, ix *advisoryIndex) []*reportTarget 
 				}
 				t := targets[k]
 				if t == nil {
-					t = &reportTarget{targetKey: k}
+					t = &reportTarget{targetKey: k, group: cmp.Or(it.Source, it.Name)}
 					targets[k] = t
 				}
 				t.hosts.or(hosts)
@@ -494,6 +524,10 @@ func (m *vulnMatcher) collect(r *vulnReport, ix *advisoryIndex) []*reportTarget 
 			}
 		}
 	}
+	return sortedTargets(targets), uncovered
+}
+
+func sortedTargets(targets map[targetKey]*reportTarget) []*reportTarget {
 	out := make([]*reportTarget, 0, len(targets))
 	for _, t := range targets {
 		slices.Sort(t.names)
@@ -518,7 +552,6 @@ func (b bitset) and(o bitset) bitset {
 
 // evaluateAll fills in the findings, from the cache where possible.
 func (m *vulnMatcher) evaluateAll(db *sql.DB, ix *advisoryIndex, targets []*reportTarget) error {
-	type pkgKey struct{ release, pkg int64 }
 	todo := map[pkgKey][]*reportTarget{}
 	cache := make(map[targetKey][]finding, len(targets)) // drops what is gone
 	for _, t := range targets {
@@ -526,7 +559,7 @@ func (m *vulnMatcher) evaluateAll(db *sql.DB, ix *advisoryIndex, targets []*repo
 			t.findings, cache[t.targetKey] = f, f
 			continue
 		}
-		k := pkgKey{ix.releases[t.source.key][t.release], ix.packages[t.pkg]}
+		k := ix.key(t.targetKey)
 		todo[k] = append(todo[k], t)
 	}
 	q, err := db.Prepare(`SELECT a.record, a.introduced, a.fixed, a.last, max(a.severity, iif(a.severity=0, r.severity, 0)), a.pro, a.module, r.cves
@@ -577,33 +610,50 @@ func (m *vulnMatcher) loadRows(q *sql.Stmt, release, pkg int64) ([]advisoryRow, 
 
 // summarize derives the fleet's CVE list and each endpoint's numbers. The
 // same CVE can be rated differently by two distributions, or for two
-// packages; it counts once, at its worst.
+// packages; it counts once, at its worst. Confirmed ratings come before those
+// of likely matches.
 func (r *vulnReport) summarize() {
 	type rated struct {
 		*reportCVE
-		hosts [sevCount]bitset
-		fix   bitset
+		hosts  [sevCount]bitset
+		likely bitset
+		fix    bitset
+		sure   bool // confirmed somewhere
 	}
 	byCVE := map[*cveInfo]*rated{}
+	var kernelHosts bitset
 	for _, t := range r.targets {
+		if t.kernel && len(t.findings) > 0 {
+			kernelHosts.or(t.hosts)
+		}
 		for _, f := range t.findings {
 			c := byCVE[f.cve]
 			if c == nil {
-				c = &rated{reportCVE: &reportCVE{cveInfo: f.cve}}
+				c = &rated{reportCVE: &reportCVE{cveInfo: f.cve, kernel: true}}
 				byCVE[f.cve] = c
 			}
-			if f.severity > c.severity || c.record == 0 {
+			c.kernel = c.kernel && t.kernel
+			if t.likely == "" {
+				c.sure = true
+			} else {
+				c.likely.or(t.hosts)
+			}
+			if c.record == 0 || f.severity > c.severity && (t.likely == "" || !c.sure) {
 				c.severity, c.record = f.severity, f.record
 			}
 			c.hosts[f.severity].or(t.hosts)
-			if f.canFix() {
+			if t.canFix(f) {
 				c.fix.or(t.hosts)
 			}
 			if !slices.Contains(c.packages, t.pkg) {
 				c.packages = append(c.packages, t.pkg)
 			}
+			if !slices.Contains(c.sources, t.group) {
+				c.sources = append(c.sources, t.group)
+			}
 		}
 	}
+	r.kernelHosts = kernelHosts.count()
 	bySlot := make([]*reportHost, len(r.slots))
 	for _, h := range r.hosts {
 		bySlot[h.slot] = h
@@ -620,12 +670,13 @@ func (r *vulnReport) summarize() {
 			})
 		}
 		c.fix.each(func(i int) { bySlot[i].fixable++ })
-		c.endpoints, c.fixable = seen.count(), c.fix.count() > 0
+		c.reportCVE.likely = c.likely.count()
+		c.endpoints, c.fixable = seen.count()-c.reportCVE.likely, c.fix.count() > 0
 		slices.Sort(c.packages)
 		r.cves = append(r.cves, c.reportCVE)
 	}
 	slices.SortFunc(r.cves, func(a, b *reportCVE) int {
-		return cmp.Or(cmp.Compare(b.severity, a.severity), cmp.Compare(b.endpoints, a.endpoints), compareCVE(b.id, a.id))
+		return cmp.Or(cmp.Compare(b.severity, a.severity), cmp.Compare(b.endpoints, a.endpoints), cmp.Compare(b.likely, a.likely), compareCVE(b.id, a.id))
 	})
 }
 
