@@ -82,7 +82,10 @@ CREATE TABLE IF NOT EXISTS schedules (
 CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, expires_at INTEGER NOT NULL);
 `
 
-type Store struct{ db *sql.DB }
+type Store struct {
+	db     *sql.DB
+	opened int64 // when this server started; agents couldn't check in before
+}
 
 func OpenStore(path string) (*Store, error) {
 	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)")
@@ -104,12 +107,18 @@ func OpenStore(path string) (*Store, error) {
 		{"schedules", "scan_for", `INTEGER NOT NULL DEFAULT 0`},
 		{"schedules", "scan_at", `INTEGER NOT NULL DEFAULT 0`},
 		{"schedules", "scan_action_id", `INTEGER NOT NULL DEFAULT 0`},
+		// Patch rollouts (patchrollout.go). parent_id marks the questions a
+		// rollout asks for its health checks, which lists leave out.
+		{"actions", "parent_id", `INTEGER NOT NULL DEFAULT 0`},
+		{"jobs", "wave", `INTEGER NOT NULL DEFAULT 0`},
+		{"jobs", "health", `TEXT NOT NULL DEFAULT ''`},       // patchHealth; only set on patch rollout jobs
+		{"jobs", "settled_at", `INTEGER NOT NULL DEFAULT 0`}, // when the health check was over
 	} {
 		if err := addColumn(db, c.table, c.col, c.def); err != nil {
 			return nil, fmt.Errorf("migrate: %w", err)
 		}
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, opened: now()}, nil
 }
 
 // addColumn adds a column to an existing table if it is missing (databases
@@ -407,7 +416,8 @@ type Action struct {
 type JobSpec struct {
 	EndpointID string
 	Params     any
-	Pending    bool // held back for a later rollout wave
+	Pending    bool         // held back for a later rollout wave
+	Health     *patchHealth // set on patch rollout jobs
 }
 
 func (s *Store) CreateAction(a *Action, jobs []JobSpec) error {
@@ -429,8 +439,12 @@ func (s *Store) CreateAction(a *Action, jobs []JobSpec) error {
 		if j.Pending {
 			st = proto.StatusPending
 		}
-		if _, err := tx.Exec(`INSERT INTO jobs(action_id,endpoint_id,params,status,created_at) VALUES(?,?,?,?,?)`,
-			a.ID, j.EndpointID, mustJSON(j.Params), st, a.CreatedAt); err != nil {
+		health := ""
+		if j.Health != nil {
+			health = mustJSON(j.Health)
+		}
+		if _, err := tx.Exec(`INSERT INTO jobs(action_id,endpoint_id,params,status,created_at,health) VALUES(?,?,?,?,?,?)`,
+			a.ID, j.EndpointID, mustJSON(j.Params), st, a.CreatedAt, health); err != nil {
 			return err
 		}
 		a.Counts[st]++
@@ -443,7 +457,7 @@ func (s *Store) Actions(limit int, kind string) ([]*Action, error) {
 	q := `SELECT id,kind,name,params,target,created_by,created_at,not_before,expires_at,note FROM actions`
 	args := []any{}
 	if kind != "" {
-		q += ` WHERE kind=?`
+		q += ` WHERE parent_id=0 AND kind=?`
 		args = append(args, kind)
 	} else {
 		q += ` WHERE kind<>'sensor'`
@@ -517,6 +531,10 @@ type JobRow struct {
 	CreatedAt  int64           `json:"created_at"`
 	StartedAt  int64           `json:"started_at"`
 	FinishedAt int64           `json:"finished_at"`
+	// Patch rollouts only; set by Jobs.
+	Wave      int             `json:"wave,omitempty"`
+	SettledAt int64           `json:"settled_at,omitempty"`
+	Health    json.RawMessage `json:"health,omitempty"`
 }
 
 // Jobs lists jobs by action or by endpoint. Output is included only when withOutput is set.
@@ -526,14 +544,14 @@ func (s *Store) Jobs(actionID int64, endpointID string, limit int, withOutput bo
 		outCol = `j.output`
 	}
 	q := `SELECT j.id, j.action_id, a.name, a.kind, j.endpoint_id, coalesce(e.hostname, '[deleted]'), j.params, j.status, ` + outCol + `, j.result,
-	        j.created_at, j.started_at, j.finished_at
+	        j.created_at, j.started_at, j.finished_at, j.wave, j.settled_at, j.health
 	      FROM jobs j JOIN actions a ON a.id=j.action_id LEFT JOIN endpoints e ON e.id=j.endpoint_id WHERE `
 	var args []any
 	if actionID > 0 {
 		q += `j.action_id=? ORDER BY e.hostname COLLATE NOCASE`
 		args = append(args, actionID)
 	} else {
-		q += `j.endpoint_id=? ORDER BY j.id DESC`
+		q += `j.endpoint_id=? AND a.parent_id=0 ORDER BY j.id DESC`
 		args = append(args, endpointID)
 	}
 	q += ` LIMIT ?`
@@ -546,14 +564,17 @@ func (s *Store) Jobs(actionID int64, endpointID string, limit int, withOutput bo
 	out := []*JobRow{}
 	for rows.Next() {
 		j := &JobRow{}
-		var params, result string
+		var params, result, health string
 		if err := rows.Scan(&j.ID, &j.ActionID, &j.ActionName, &j.ActionKind, &j.EndpointID, &j.Hostname, &params, &j.Status, &j.Output, &result,
-			&j.CreatedAt, &j.StartedAt, &j.FinishedAt); err != nil {
+			&j.CreatedAt, &j.StartedAt, &j.FinishedAt, &j.Wave, &j.SettledAt, &health); err != nil {
 			return nil, err
 		}
 		j.Params = json.RawMessage(params)
 		if result != "" {
 			j.Result = json.RawMessage(result)
+		}
+		if health != "" {
+			j.Health = json.RawMessage(health)
 		}
 		out = append(out, j)
 	}
@@ -586,7 +607,8 @@ const restartGrace = 60
 // Patch and agent-update jobs never overlap on an endpoint: the agent restarts
 // as soon as it has replaced itself, which would kill a running installation,
 // and a reboot after patching would interrupt an agent update. The later one
-// stays queued until the earlier one is over.
+// stays queued until the earlier one is over. In a patch rollout that includes
+// the health check, which an agent restart would disturb.
 func (s *Store) DispatchJobs(ctx context.Context, endpointID string) ([]proto.Job, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -599,7 +621,8 @@ func (s *Store) DispatchJobs(ctx context.Context, endpointID string) ([]proto.Jo
 	     AND NOT (a.kind IN ('patch','update_agent') AND EXISTS (
 	       SELECT 1 FROM jobs o JOIN actions oa ON oa.id=o.action_id
 	       WHERE o.endpoint_id=j.endpoint_id AND oa.kind IN ('patch','update_agent') AND oa.kind<>a.kind
-	         AND ((o.status='running' AND (oa.kind='patch' OR o.started_at>?)) OR (o.status IN ('succeeded','failed') AND o.finished_at>?))))
+	         AND ((o.status='running' AND (oa.kind='patch' OR o.started_at>?)) OR (o.status IN ('succeeded','failed') AND o.finished_at>?)
+	           OR (oa.kind='patch' AND `+unsettledPatch+`))))
 	   ORDER BY j.id`, endpointID, t, t, t-1800, t-restartGrace)
 	if err != nil {
 		return nil, err
@@ -643,7 +666,13 @@ func (s *Store) JobResult(endpointID string, jobID int64, r proto.JobResult) err
 	if r.Status == proto.StatusSucceeded {
 		status = proto.StatusSucceeded
 	}
-	_, err := s.db.Exec(`UPDATE jobs SET status=?, output=?, result=?, finished_at=? WHERE id=? AND endpoint_id=? AND status IN ('running','failed')`,
+	// A patch rollout job also records what the endpoint looked like before the
+	// reboot that may follow, in the same statement so a rollout never sees the
+	// one without the other. Once its health check is over the outcome stands.
+	_, err := s.db.Exec(`UPDATE jobs SET status=?, output=?, result=?, finished_at=?,
+	    health=CASE WHEN health='' THEN '' ELSE (SELECT json_set(jobs.health, '$.boot_time', coalesce(json_extract(e.info,'$.boot_time'),0),
+	      '$.reboot_required', e.reboot_required) FROM endpoints e WHERE e.id=jobs.endpoint_id) END
+	  WHERE id=? AND endpoint_id=? AND status IN ('running','failed') AND settled_at=0`,
 		status, r.Output, string(r.Result), now(), jobID, endpointID)
 	return err
 }
@@ -663,7 +692,8 @@ func (s *Store) Housekeep(metricRetention time.Duration) error {
 		q    string
 		args []any
 	}{
-		{`UPDATE jobs SET status='expired', finished_at=? WHERE status IN ('queued','pending') AND action_id IN (SELECT id FROM actions WHERE expires_at<=?)`, []any{t, t}},
+		{`UPDATE jobs SET status='expired', finished_at=? WHERE status IN ('queued','pending') AND action_id IN (SELECT id FROM actions WHERE expires_at<=?
+		    AND NOT (kind='patch' AND json_extract(params,'$.rollout') IS NOT NULL))`, []any{t, t}}, // patch rollouts do it themselves and say why
 		// A job still running long after dispatch means the agent died mid-job.
 		{`UPDATE jobs SET status='failed', finished_at=?, output=output || char(10) || '[server] no result received; timed out' WHERE status='running' AND started_at<? AND action_id IN (SELECT id FROM actions WHERE kind='sensor')`, []any{t, t - 900}},
 		{`UPDATE jobs SET status='failed', finished_at=?, output=output || char(10) || '[server] no result received; timed out' WHERE status='running' AND started_at<?`, []any{t, t - 4*3600}},

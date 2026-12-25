@@ -599,7 +599,20 @@ func (s *Server) startAction(req createActionReq, user string) (*Action, int, er
 		if p.Reboot != proto.RebootNever {
 			label += " (reboot: " + strings.ReplaceAll(p.Reboot, "_", " ") + ")"
 		}
-		params = p
+		ro, err := patchRolloutParam(req.Params)
+		if err != nil {
+			return nil, 0, err
+		}
+		params = patchActionParams{p, ro}
+		if ro != nil && len(jobs) > 0 {
+			if err := planPatchRollout(ro, jobs, targets, busy); err != nil {
+				return nil, 0, err
+			}
+			label += fmt.Sprintf(" (waves of %d)", ro.BatchSize)
+			if req.ExpiresMinutes <= 0 {
+				expires = patchRolloutMinutes(ro, len(jobs))
+			}
+		}
 	case proto.JobUpdateAgent:
 		label = "Update agent"
 		bins := s.agentBinaries()

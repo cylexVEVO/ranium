@@ -346,7 +346,7 @@ tbody tr:has(.empty):hover td { background: none; }
 .modal-head h2 { margin: 0; flex: 1; font-size: 18px; }
 .modal-body { padding: 12px 20px 20px; overflow: auto; display: flex; flex-direction: column; gap: 16px; }
 .modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 14px 20px; border-top: 1px solid var(--border); }
-.when { display: flex; flex-direction: column; gap: 16px; }
+.when, .waves { display: flex; flex-direction: column; gap: 16px; }
 .days { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 .radio-cards { display: grid; gap: 8px; }
 .radio-card { display: flex; flex-direction: row; gap: 10px; align-items: flex-start; padding: 11px 13px; border: 1px solid var(--border-strong); border-radius: var(--radius); cursor: pointer; color: var(--text); font-size: 14px; font-weight: 500; }
