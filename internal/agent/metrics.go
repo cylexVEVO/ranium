@@ -34,7 +34,7 @@ func (c *collector) info(ctx context.Context) proto.SystemInfo {
 		return *c.infoMemo
 	}
 	si := proto.SystemInfo{
-		OS: runtime.GOOS, Arch: runtime.GOARCH, PkgManager: c.pkgName, PatchPolicy: proto.PatchPolicyVersion, AgentVersion: Version, AgentSHA256: SelfSHA256(),
+		OS: runtime.GOOS, Arch: runtime.GOARCH, PkgManager: c.pkgName, PatchPolicy: proto.PatchPolicyVersion, Hardening: proto.HardeningVersion, AgentVersion: Version, AgentSHA256: SelfSHA256(),
 	}
 	if h, err := host.InfoWithContext(ctx); err == nil {
 		si.Hostname = h.Hostname

@@ -1,6 +1,6 @@
 // CVE views. app.js passes in its helpers, so the two modules don't import
 // each other.
-export function vulnViews({ $, esc, get, api, post, ago, fmtTime, plural, poller, toast, confirmModal }) {
+export function vulnViews({ $, esc, get, api, post, ago, fmtTime, plural, poller, toast, confirmModal, expander }) {
   const SEVERITIES = [['critical', 'Critical', 'critical'], ['high', 'High', 'serious'], ['medium', 'Medium', 'warning'], ['low', 'Low', 'info'], ['negligible', 'Negligible', ''], ['unknown', 'Not rated', '']];
   const badge = (sev) => { const s = SEVERITIES.find(([k]) => k === sev) || ['', sev, '']; return `<span class="badge ${s[2]}">${esc(s[1])}</span>`; };
   const STATUS = { covered: 'Covered', ended: 'Only older CVEs', pending: 'Not downloaded yet', not_covered: 'Not covered', no_software: 'No software reported' };
@@ -35,8 +35,13 @@ export function vulnViews({ $, esc, get, api, post, ago, fmtTime, plural, poller
         <select id="cv-sev" aria-label="Severity"></select>
         <label class="inline"><input type="checkbox" id="cv-fix" ${search.fixable ? 'checked' : ''}> Fix available</label><span class="faint small" id="cv-n"></span></div>
       <div class="table-wrap"><table><thead><tr><th>CVE</th><th>Severity</th><th class="hide-sm">Packages</th><th class="right">Endpoints</th></tr></thead><tbody id="cv-rows"></tbody></table></div>`;
+    let last = null;
+    const exp = expander(el, async (id) => (await get(`/api/vulnerabilities/${encodeURIComponent(id)}`)).affected.map((a) => ({
+      text: `${a.packages.join(', ')} ${a.version}, ${a.fixed ? `fixed in ${a.fixed}${a.pro ? ' (needs Ubuntu Pro)' : ''}` : 'no fix yet'}`, endpoints: a.endpoints,
+    })), () => draw(last));
     const draw = (r) => {
       if (!el.isConnected) return;
+      last = r;
       if (!r.ready) {
         $('#cv-body').innerHTML = `<div class="empty">${r.enabled ? '<strong>Working on it</strong>Installed packages are being compared with the advisories.' : OFF}</div>`;
         return;
@@ -53,7 +58,7 @@ export function vulnViews({ $, esc, get, api, post, ago, fmtTime, plural, poller
       const filtered = search.q || search.severity || search.fixable;
       const none = filtered ? 'No CVE matches.' : covered ? 'No known CVEs on the covered endpoints.' : '<strong>No endpoint is covered</strong>The coverage list above says why.';
       $('#cv-rows').innerHTML = r.items.length ? r.items.map((c) => `<tr><td><a class="name nowrap" href="${cveHref(c.id)}">${esc(c.id)}</a>${c.summary ? `<div class="faint small clip" title="${esc(c.summary)}">${esc(c.summary)}</div>` : ''}</td>
-        <td>${badge(c.severity)}</td><td class="wrap hide-sm">${names(c.packages, 2)}${c.fixable ? '' : '<div class="faint small">no fix yet</div>'}</td><td class="right num">${c.endpoints}</td></tr>`).join('') + more(4, r.items.length, r.total)
+        <td>${badge(c.severity)}</td><td class="wrap hide-sm">${names(c.packages, 2)}${c.fixable ? '' : '<div class="faint small">no fix yet</div>'}</td><td class="right">${exp.button(c.id, c.endpoints, c.id)}</td></tr>${exp.row(c.id, 4)}`).join('') + more(4, r.items.length, r.total)
         : `<tr><td colspan="4"><div class="empty">${none}</div></td></tr>`;
       $('#cv-cover').innerHTML = r.coverage.map((c) => `<tr><td>${esc(c.label)}</td><td class="wrap">${c.status === 'covered' ? 'Covered' : `<strong>${esc(STATUS[c.status] || c.status)}</strong>`}${c.reason ? `<div class="faint small">${esc(c.reason)}</div>` : ''}</td><td class="right num">${c.endpoints}</td></tr>`).join('')
         || '<tr><td colspan="3"><div class="empty">No endpoints have enrolled yet.</div></td></tr>';
@@ -65,7 +70,10 @@ export function vulnViews({ $, esc, get, api, post, ago, fmtTime, plural, poller
       if (e.target.id === 'cv-fix') { search.fixable = e.target.checked ? '1' : ''; l.reset(); }
     });
     el.addEventListener('click', (e) => { if (e.target.closest('[data-more]')) l.more(); });
-    const stop = poller(l.load, 15000);
+    const stop = poller(async () => {
+      await l.load();
+      if (last?.ready) await exp.refresh(last.items.map((c) => c.id));
+    }, 15000);
     return () => { stop(); l.stop(); };
   }
 

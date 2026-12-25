@@ -58,6 +58,7 @@ func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 		TopMem         []ranked  `json:"top_mem"`
 		TopDisk        []ranked  `json:"top_disk"`
 		RecentActions  []*Action `json:"recent_actions"`
+		Misconfigured  int       `json:"misconfigured"`           // endpoints with critical or high findings
 		ServerUpdate   string    `json:"server_update,omitempty"` // newer release of the server
 	}{Total: len(eps), ServerUpdate: s.upd.available()}
 	plat, pms := map[string]int{}, map[string]int{}
@@ -92,6 +93,10 @@ func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 	}
 	out.Platforms, out.PkgManagers = sortNamed(plat), sortNamed(pms)
 	out.TopCPU, out.TopMem, out.TopDisk = top(cpu, 5), top(mem, 5), top(disk, 5)
+	if out.Misconfigured, err = s.st.misconfigured(); err != nil {
+		serverError(w, err)
+		return
+	}
 	if out.RecentActions, err = s.st.Actions(6, ""); err != nil {
 		serverError(w, err)
 		return
@@ -554,7 +559,7 @@ func (s *Server) startAction(req createActionReq, user string) (*Action, int, er
 		}
 	}
 
-	expires := map[string]int{proto.JobSensor: 10, proto.JobScan: 60, proto.JobReboot: 60, proto.JobPatch: 24 * 60, proto.JobUpdateAgent: 24 * 60}[req.Kind]
+	expires := map[string]int{proto.JobSensor: 10, proto.JobScan: 60, proto.JobReboot: 60, proto.JobPatch: 24 * 60, proto.JobUpdateAgent: 24 * 60, proto.JobHardening: 60}[req.Kind]
 	if req.ExpiresMinutes > 0 {
 		expires = min(req.ExpiresMinutes, 30*24*60)
 	}
@@ -587,6 +592,16 @@ func (s *Server) startAction(req createActionReq, user string) (*Action, int, er
 	case proto.JobScan:
 		label = "Scan for updates"
 		for _, e := range targets {
+			jobs = append(jobs, JobSpec{EndpointID: e.ID, Params: struct{}{}})
+		}
+		params = struct{}{}
+	case proto.JobHardening:
+		label = "Check configuration"
+		for _, e := range targets {
+			if e.Info.Hardening == 0 {
+				skipped++ // the agent is too old
+				continue
+			}
 			jobs = append(jobs, JobSpec{EndpointID: e.ID, Params: struct{}{}})
 		}
 		params = struct{}{}
@@ -731,6 +746,8 @@ func (s *Server) startAction(req createActionReq, user string) (*Action, int, er
 		msg := "no endpoints match the target"
 		if skipped > 0 && req.Kind == proto.JobUpdateAgent {
 			msg = fmt.Sprintf("all %d targeted agent(s) are up to date", skipped)
+		} else if skipped > 0 && req.Kind == proto.JobHardening {
+			msg = fmt.Sprintf("the agents of all %d targeted endpoint(s) are too old to check the configuration: update them first", skipped)
 		} else if skipped > 0 {
 			msg = fmt.Sprintf("none of the %d targeted endpoint(s) need these updates", skipped)
 		}
