@@ -58,8 +58,9 @@ const fmtPct = (v) => (v == null ? '–' : `${Math.round(v)}%`);
 function fmtBytes(n, digits = 1) {
   if (!n) return '0 B';
   const u = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
-  const i = Math.min(u.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
-  return `${(n / 1024 ** i).toFixed(i ? digits : 0)} ${u[i]}`;
+  // Rates and chart scales can be below 1.
+  const i = Math.max(0, Math.min(u.length - 1, Math.floor(Math.log(n) / Math.log(1024))));
+  return `${(n / 1024 ** i).toFixed(i || n < 1 ? digits : 0)} ${u[i]}`;
 }
 const fmtRate = (n) => `${fmtBytes(n)}/s`;
 function fmtDuration(sec) {
