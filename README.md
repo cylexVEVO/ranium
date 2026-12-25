@@ -249,6 +249,9 @@ Anything not covered is shown as *not covered*, never as having no vulnerabiliti
 - **Severity** is the distribution's own rating if it has one, and otherwise the CVSS 3 score. CVEs that only have a CVSS 4 score, or none, are *not rated*. AlmaLinux and Rocky Linux rate an advisory as a whole, so all its CVEs share that rating.
 - **Group by package** lists each source package with its number of CVEs instead, in the CVE list and on each endpoint. Click one to see its CVEs.
 - **Downloads:** only for distributions your endpoints run. The first one is about 1 GB for Ubuntu, 100 MB for Debian and 10 MB for each of the others. It is unpacked as it arrives, not stored; what is kept takes about 100 MB for everything. After that the server checks once a day and downloads only the records that changed.
+- **Deploying a fix:** *Deploy fix…* on a CVE's page opens the deploy dialog with the updates that contain the fix and the endpoints that need them. Patch rules, waves and start times work as in any deployment.
+  - It uses the updates from each endpoint's latest scan. Endpoints it can't fix are listed with the reason, such as a CVE that is only [likely](#likely-cves), no published fix, a fix that needs Ubuntu Pro, or no matching update in the scan.
+  - A fixed kernel only takes effect after a restart. The old one stays listed until it is removed, which Ranium doesn't do.
 - **Failures:** Settings shows when each distribution was last refreshed and any error. The previous data stays in use, and the server tries again every hour.
 - **Without internet access**, copy `<distribution>/all.zip` from `https://osv-vulnerabilities.storage.googleapis.com` for `Alpine`, `AlmaLinux`, `Rocky Linux`, `Debian` and `Ubuntu` to an internal web server, and set `--advisory-url` to it. The web server must support range requests and send an `ETag`, as nginx and Apache do.
 - **Limits:**

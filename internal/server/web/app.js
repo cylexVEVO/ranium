@@ -607,10 +607,10 @@ async function setApproval(manager, id, name, versions, approve) {
   } catch (e) { toast(e.message, 'error'); return false; }
 }
 
-function patchModal({ target, endpointIds, filter, packages, count, router }) {
+function patchModal({ title, name = '', target, endpointIds, filter, packages, count, router }) {
   const selected = packages && packages.length;
   modal({
-    title: selected ? 'Deploy selected updates' : 'Deploy patches',
+    title: title || (selected ? 'Deploy selected updates' : 'Deploy patches'),
     body: `
       <div class="muted">Target: <strong style="color:var(--text)">${esc(target)}</strong>${count != null ? ` <span class="faint">(${count} endpoint${count === 1 ? '' : 's'})</span>` : ''}</div>
       ${router ? '<div class="callout"><span>The router installs the updates and restarts. Everything behind it is offline for a few minutes.</span></div>' : ''}
@@ -623,7 +623,7 @@ function patchModal({ target, endpointIds, filter, packages, count, router }) {
       <label${router ? ' hidden' : ''}>Reboot<select name="reboot">${optionsHTML(REBOOTS, 'if_required')}</select></label>
       ${count === 1 ? '' : patchWavesHTML({ count })}
       ${whenHTML({ now: true, repeat: !selected })}
-      <label>Action name (optional)<input name="name" placeholder="e.g. December security rollup"></label>
+      <label>Action name (optional)<input name="name" value="${esc(name)}" placeholder="e.g. December security rollup"></label>
       <div class="form-error"></div>`,
     foot: '<button class="btn" data-close type="button">Cancel</button><button class="btn btn-primary" data-go type="button">Deploy</button>',
     onMount: (el, close) => {
@@ -749,7 +749,7 @@ function offlineAlertsModal(endpoints, onDone) {
 let current = null; // { cleanup }
 // For the lists that open to show their endpoints.
 const expander = (...a) => endpointExpander({ $, esc, icon, plural }, ...a);
-const { tabs, viewCVEs, viewCVE, mountEndpointCVEs, mountAdvisorySettings } = vulnViews({ $, esc, get, api, post, ago, fmtTime, plural: (...a) => plural(...a), poller, toast, confirmModal, expander });
+const { tabs, viewCVEs, viewCVE, mountEndpointCVEs, mountAdvisorySettings } = vulnViews({ $, esc, get, api, post, ago, fmtTime, plural: (...a) => plural(...a), poller, toast, confirmModal, patchModal, expander });
 const { viewSoftware, viewSoftwareDetail, mountEndpointSoftware } = softwareViews({ tabs, $, esc, get, ago, fmtTime, plural: (...a) => plural(...a), onlinePill, poller, toast, expander });
 const { viewHardening, viewCheck, mountEndpointHardening } = hardeningViews({ $, esc, get, post, ago, fmtTime, plural: (...a) => plural(...a), poller, toast, modal, createAction });
 const { addDevice, mountConnections, mountInterfaces } = deviceViews({ $, $$, esc, api, get, post, ago, fmtTime, fmtRate, plural: (...a) => plural(...a), poller, toast, modal, confirmModal, icon, optionsHTML });
