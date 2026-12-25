@@ -172,3 +172,48 @@ func TestRolloutSkipsUnpickedJobs(t *testing.T) {
 		t.Fatalf("rollout did not continue: %v %v", w, w2)
 	}
 }
+
+// An agent update rollout stored before patch rollouts existed carries on.
+func TestRolloutFromOlderDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "r.db")
+	st, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var eps []string
+	var specs []JobSpec
+	for i := 0; i < 2; i++ {
+		id, _, _ := st.Enroll(fmt.Sprintf("machine-%02d", i), "")
+		checkin(t, st, id, "old")
+		eps = append(eps, id)
+		specs = append(specs, JobSpec{EndpointID: id, Params: proto.UpdateAgentParams{SHA256: "new"}, Pending: true})
+	}
+	a := &Action{Kind: proto.JobUpdateAgent, Params: json.RawMessage(`{"rollout":{"batch_size":1,"max_failures":1}}`), ExpiresAt: now() + 3600}
+	if err := st.CreateAction(a, specs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AdvanceRollout(a.ID, now()-60); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"jobs DROP COLUMN wave", "jobs DROP COLUMN health", "jobs DROP COLUMN settled_at", "actions DROP COLUMN parent_id"} {
+		if _, err := st.db.Exec("ALTER TABLE " + q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st.Close()
+	if st, err = OpenStore(path); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	finish(t, st, eps[0], proto.StatusSucceeded)
+	if ids, err := st.ActiveRollouts(); err != nil || len(ids) != 1 {
+		t.Fatalf("active: %v %v", ids, err)
+	}
+	if w, err := st.AdvanceRollout(a.ID, now()-60); err != nil || len(w) != 0 {
+		t.Fatalf("released before the new build is back: %v %v", w, err)
+	}
+	checkin(t, st, eps[0], "new")
+	if w, err := st.AdvanceRollout(a.ID, now()-60); err != nil || len(w) != 1 || w[0] != eps[1] {
+		t.Fatalf("wave 2: %v %v", w, err)
+	}
+}

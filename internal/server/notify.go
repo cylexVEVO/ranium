@@ -561,11 +561,13 @@ type actionProgress struct {
 }
 
 // unnotifiedActions returns the progress of actions not yet seen finishing. A
-// rollout's successful job stays active until the new agent build is verified.
+// rollout's successful job stays active until the new agent build, or the
+// patched endpoint's health, is verified.
 func (s *Store) unnotifiedActions(t int64) ([]actionProgress, error) {
 	rows, err := s.db.Query(`SELECT a.id, a.name, a.note, a.notified_failures, count(j.id),
 	    count(CASE WHEN j.status IN ('pending','queued','running')
-	      OR (j.status='succeeded' AND j.result='' AND a.kind=? AND a.expires_at>? AND json_extract(a.params,'$.rollout') IS NOT NULL) THEN 1 END),
+	      OR (j.status='succeeded' AND j.result='' AND a.kind=? AND a.expires_at>? AND json_extract(a.params,'$.rollout') IS NOT NULL)
+	      OR (j.status='succeeded' AND j.health<>'' AND j.settled_at=0) THEN 1 END),
 	    count(CASE WHEN j.status='succeeded' THEN 1 END), count(CASE WHEN j.status='failed' THEN 1 END),
 	    count(CASE WHEN j.status='expired' THEN 1 END), count(CASE WHEN j.status='cancelled' THEN 1 END)
 	  FROM actions a LEFT JOIN jobs j ON j.action_id=a.id

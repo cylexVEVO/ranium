@@ -18,6 +18,7 @@ Endpoint monitoring and patch management, in the spirit of Tanium: a central ser
   - Deploy to one endpoint, a selection, or the whole fleet. Modes are *security only*, *all* or *selected packages*. Reboot policy is never, if required, or always.
   - Each endpoint gets only the selected updates that apply to it.
   - Endpoints with nothing to install are skipped.
+  - Deployments can roll out **in waves**, so a bad update stops early. See [Patching in waves](#patching-in-waves).
   - apt never removes packages during a deployment. Packages that apt keeps back are upgraded on their own when that is safe. Otherwise the job fails and says why, for example that the upgrade would remove another package or that the package is held.
 - **Patch rules:** keep updates from being installed, by package name with `*` as a wildcard (`postgresql*`) or Windows KB, on the whole fleet, an OS or a tag.
   - *Never install* excludes matching updates. *Wait before installing* holds them until they are N days old, optionally letting security updates through.
@@ -34,7 +35,7 @@ Endpoint monitoring and patch management, in the spirit of Tanium: a central ser
   - Online endpoints are scanned 15 minutes before a patch run, so updates released since their last scan are included. If scans are still going when the run is due, it waits for them, at most 10 minutes from when they started. *Run now* uses the latest scan instead.
   - Endpoints that don't come online within the start window are skipped. The window limits when installs start, not when they finish.
   - If the server is down at the scheduled time, the run starts late if the window is still open and is otherwise recorded as missed.
-  - Endpoints still working on an earlier deployment of the same kind are left out. Patching and agent updates never run at the same time on one endpoint.
+  - Endpoints still working on an earlier deployment of the same kind are left out. Patching and agent updates never run at the same time on one endpoint, and an agent update also waits for the health check of a patch rollout.
 - **Actions:** every deployment, scan and reboot is tracked per endpoint, with live streaming output, status, cancel, and expiry for endpoints that stay offline.
 - **Notifications:** push alerts to your iPhone, iPad or Mac through [brrr](https://brrr.now) when an endpoint goes offline, an action fails, a scan finds new security updates, a disk fills up, or CPU or memory usage stays high. See [Notifications](#notifications).
 - **Fast dispatch:** agents long-poll the server, so jobs start within a second without opening any inbound port on the endpoint.
@@ -131,6 +132,42 @@ Or install manually: `ranium-agent install --server URL --enroll-token TOKEN`. O
 | `--secure-cookies` | `RANIUM_SECURE_COOKIES=1` | | set behind a TLS proxy |
 | `--checkin-interval` | | `30s` | metrics interval pushed to agents |
 | `--metric-retention` | | `168h` | metric history kept |
+
+## Patching in waves
+
+Choose *Rollout: In waves, with health checks* in a deploy dialog or a patch schedule. Without it, all endpoints are patched at once.
+
+| Option | |
+|---|---|
+| Endpoints per wave | how many endpoints are patched at a time |
+| Failure limit | this many failed endpoints halt the rollout; the default is 1 |
+| Canary tag | endpoints with this tag go first, all at once, as their own stage |
+| Wait between waves | up to 24 hours, counted from when the wave was verified |
+| Services | up to 10 names that must be running after patching |
+
+The next wave starts once every endpoint in the current one is verified and the wait is over. The action page shows the wave and what the rollout is waiting for.
+
+**Health check.** An endpoint is healthy once it has checked in again after the job finished.
+
+- If the job reboots it, only a check-in from after the reboot counts. The server tells by the endpoint's uptime, or by its boot time in LXC containers.
+- An endpoint fails if the installation fails, if it doesn't check in within 10 minutes (60 with a reboot), or if a listed service isn't running 5 minutes after it is back. With a `--checkin-interval` over 90 seconds, the limits are at least three intervals.
+- **A service that doesn't exist on an endpoint counts as not running, so the endpoint fails.** That catches misspelt names and services an update removed. If endpoints run different services, deploy to them separately, for example by tag.
+
+**Patch rules** are applied before the waves are planned, and again to endpoints still waiting for a wave when a rule or approval changes. If all canaries are left out because their agents are too old to enforce the rules, the deployment is refused.
+
+**Halting.** At the failure limit, endpoints that haven't started are not patched, and the action's note says which endpoints failed and why. Installs already running finish.
+
+**Canaries.** No other endpoint is patched until a canary is healthy.
+
+- If all canaries fail or drop out, the rollout halts even below the failure limit.
+- If all canaries are offline, it waits for one. If only some are, those join a later wave.
+- If no targeted endpoint has the tag, the deployment is refused. If the tagged ones need no updates, for example because an earlier run patched them, the waves start right away.
+
+**Offline endpoints** wait for a later wave. One that goes offline before picking up its job is skipped after 10 minutes and doesn't count as a failure.
+
+**Start window.** A schedule's start window covers all waves: no install starts after it closes, and health checks of endpoints already patched still finish. Endpoints not reached by then expire, and the action's note says how many. The next run picks them up if they still need updates. Pick a window long enough for all waves and waits. A wait as long as the window is refused, because only the first wave would run. Deployments started right away have 7 days plus the waits between waves, at most 30 days.
+
+**Older agents** work without an update. They don't report whether they are rebooting, so the server reads that from the job's output. An agent that can't check services fails the check, with a note to update it.
 
 ## Notifications
 

@@ -236,10 +236,11 @@ function trackAction(action, extra = '') {
   const text = $('.small', el);
   let stop = () => {}, timer, gone = false;
   const dismiss = () => { gone = true; stop(); clearTimeout(timer); el.remove(); trackers.delete(dismiss); };
-  const show = (a) => {
-    const c = a.counts || {}, msg = progressText(a);
+  const show = (a, jobs = []) => {
+    const checking = jobs.filter(isChecking).length;
+    const c = a.counts || {}, msg = progressText(a) + (checking ? `, checking ${checking}` : '');
     if (text.textContent !== msg) text.textContent = msg; // announced by aria-live, so only on change
-    if (c.pending || c.queued || c.running) return;
+    if (c.pending || c.queued || c.running || checking) return;
     stop();
     const bad = c.failed || c.expired, kind = bad ? 'error' : c.cancelled ? '' : 'ok';
     if (kind) el.classList.add(kind);
@@ -252,8 +253,8 @@ function trackAction(action, extra = '') {
   $('#toasts').append(el);
   stop = poller(async () => {
     try {
-      const { action: a } = await get(`/api/actions/${action.id}`);
-      if (!gone) show(a);
+      const { action: a, jobs } = await get(`/api/actions/${action.id}`);
+      if (!gone) show(a, jobs);
     } catch (e) {
       // Ride out network trouble; give up only if the action no longer exists.
       if (e instanceof ApiError && e.message === 'action not found') dismiss();
@@ -356,6 +357,37 @@ async function startOrSchedule(el, close, when, req) {
   } catch (e) { $('.form-error', el).textContent = e.message; }
 }
 
+// "Rollout" controls shared by the deploy and schedule dialogs (patches only;
+// agent updates have their own, simpler ones).
+const SOAKS = [[0, 'No wait'], [15, '15 minutes'], [30, '30 minutes'], [60, '1 hour'], [120, '2 hours'], [240, '4 hours'], [480, '8 hours'], [1440, '24 hours']];
+const soakText = (m) => (SOAKS.find(([v]) => v === m) || [0, `${m} minutes`])[1];
+function patchWavesHTML({ value: ro, count }) {
+  const hint = (t) => `<span class="faint" style="font-weight:400">${t}</span>`;
+  const soak = ro?.soak_minutes || 0;
+  const soaks = SOAKS.some(([m]) => m === soak) ? SOAKS : [...SOAKS, [soak, soakText(soak)]].sort((a, b) => a[0] - b[0]);
+  return `<label>Rollout<select name="rollout">${optionsHTML([['all', 'All endpoints at once'], ['waves', 'In waves, with health checks']], ro ? 'waves' : 'all')}</select></label>
+    <div class="waves" data-waves>
+      <div class="grid g2"><label>Endpoints per wave<input type="number" name="wave-size" min="1" value="${ro ? ro.batch_size : count ? Math.min(10, Math.ceil(count / 10)) : 5}"></label>
+        <label>Halt after this many failures<input type="number" name="wave-fails" min="1" value="${ro ? ro.max_failures : 1}">${hint('Remaining endpoints are not patched')}</label></div>
+      <div class="grid g2"><label>Canary tag (optional)<input name="wave-canary" maxlength="40" value="${esc(ro?.canary_tag || '')}" placeholder="e.g. canary">${hint('Endpoints with this tag go first, all at once')}</label>
+        <label>Wait between waves<select name="wave-soak">${optionsHTML(soaks, soak)}</select>${hint('Starts once the wave is healthy')}</label></div>
+      <label>Services that must be running afterwards (optional)<input name="wave-services" value="${esc((ro?.services || []).join(', '))}" placeholder="e.g. nginx, sshd">${hint('An endpoint that does not have one of these counts as failed')}</label>
+      <p class="muted" style="margin:0">The next wave starts once every endpoint in this one has checked in again, after its reboot if there was one. Installs only start within the start window (7 days plus the waits if started now). Endpoints not reached by then are left unpatched, and the action says so. Health checks still finish after the window.</p>
+    </div>`;
+}
+// Wires up patchWavesHTML; the returned function reads it: undefined for "all at once".
+function initPatchWaves(el) {
+  const f = (n) => $(`[name=${n}]`, el);
+  const sync = () => { $('[data-waves]', el).hidden = f('rollout').value !== 'waves'; };
+  f('rollout').addEventListener('change', sync);
+  sync();
+  return () => (f('rollout').value !== 'waves' ? undefined : {
+    batch_size: Math.floor(+f('wave-size').value) || 0, max_failures: Math.floor(+f('wave-fails').value) || 1,
+    canary_tag: f('wave-canary').value.trim(), soak_minutes: +f('wave-soak').value,
+    services: f('wave-services').value.split(/[\s,]+/).filter(Boolean),
+  });
+}
+
 function scheduleModal({ schedule: s, endpoints, onDone }) {
   const p = s?.params || {}, ro = p.rollout;
   const targets = [['{}', 'All endpoints'], ...['linux', 'windows'].map((os) => [JSON.stringify({ os }), `${titleCase(os)} endpoints`]),
@@ -377,6 +409,7 @@ function scheduleModal({ schedule: s, endpoints, onDone }) {
         <label>Updates<select name="mode">${optionsHTML(modes, p.mode)}</select></label>
         <label>Reboot<select name="reboot">${optionsHTML(REBOOTS, p.reboot || 'if_required')}</select></label>
       </div>
+      <div class="waves" data-kind="patch">${patchWavesHTML({ value: s?.kind === 'patch' ? ro : null })}</div>
       <div class="grid g2" data-kind="update_agent">
         <label>Endpoints per wave<input type="number" name="batch" min="0" value="${ro ? ro.batch_size : s ? 0 : 5}"><span class="faint" style="font-weight:400">0 updates all at once</span></label>
         <label>Halt after this many failures<input type="number" name="fails" min="1" value="${ro ? ro.max_failures : 1}"><span class="faint" style="font-weight:400">Applies to waves</span></label>
@@ -391,11 +424,11 @@ function scheduleModal({ schedule: s, endpoints, onDone }) {
       const sync = () => $$('[data-kind]', el).forEach((x) => { x.hidden = x.dataset.kind !== f('kind').value; });
       f('kind').addEventListener('change', sync);
       sync();
-      const readWhen = initWhen(el);
+      const readWhen = initWhen(el), readWaves = initPatchWaves(el);
       $('[data-go]', el).addEventListener('click', async () => {
         const kind = f('kind').value, mode = f('mode').value, batch = +f('batch').value || 0;
         const params = kind === 'patch'
-          ? { mode, reboot: f('reboot').value, packages: mode === 'selected' ? p.packages : undefined }
+          ? { mode, reboot: f('reboot').value, packages: mode === 'selected' ? p.packages : undefined, rollout: readWaves() }
           : batch > 0 ? { rollout: { batch_size: batch, max_failures: Math.max(1, +f('fails').value || 1) } } : {};
         const ids = f('target').value === 'ids';
         const when = readWhen();
@@ -423,7 +456,7 @@ function scheduleWhat(s) {
   const p = s.params || {};
   if (s.kind === 'update_agent') return `Agent updates, ${p.rollout ? `in waves of ${p.rollout.batch_size}` : 'all at once'}`;
   const what = { all: 'All updates', security: 'Security updates', selected: (p.packages || []).slice(0, 3).join(', ') + (p.packages?.length > 3 ? ` +${p.packages.length - 3}` : '') }[p.mode];
-  return `${what}, ${{ never: 'never reboot', if_required: 'reboot if required', always: 'always reboot' }[p.reboot]}`;
+  return `${what}, ${{ never: 'never reboot', if_required: 'reboot if required', always: 'always reboot' }[p.reboot]}${p.rollout ? `, in waves of ${p.rollout.batch_size}` : ''}`;
 }
 
 function viewSchedules(el) {
@@ -569,15 +602,17 @@ function patchModal({ target, endpointIds, filter, packages, count }) {
       </div></div>`}
       <div id="pm-rules" aria-live="polite" hidden></div>
       <label>Reboot<select name="reboot">${optionsHTML(REBOOTS, 'if_required')}</select></label>
+      ${count === 1 ? '' : patchWavesHTML({ count })}
       ${whenHTML({ now: true, repeat: !selected })}
       <label>Action name (optional)<input name="name" placeholder="e.g. December security rollup"></label>
       <div class="form-error"></div>`,
     foot: '<button class="btn" data-close type="button">Cancel</button><button class="btn btn-primary" data-go type="button">Deploy</button>',
     onMount: (el, close) => {
       const readWhen = initWhen(el, (v) => { $('[data-go]', el).textContent = v === 'now' ? 'Deploy' : 'Schedule'; });
+      const readWaves = count === 1 ? () => undefined : initPatchWaves(el);
       const request = () => ({
         kind: 'patch', name: $('input[name=name]', el).value, endpoint_ids: endpointIds, filter,
-        params: { mode: selected ? 'selected' : $('input[name=mode]:checked', el).value, reboot: $('select[name=reboot]', el).value, packages: selected ? packages.map((p) => p.id) : undefined },
+        params: { mode: selected ? 'selected' : $('input[name=mode]:checked', el).value, reboot: $('select[name=reboot]', el).value, packages: selected ? packages.map((p) => p.id) : undefined, rollout: readWaves() },
       });
       $('[data-go]', el).addEventListener('click', () => startOrSchedule(el, close, readWhen(), request()));
       // Say up front what patch rules will leave out.
@@ -585,7 +620,9 @@ function patchModal({ target, endpointIds, filter, packages, count }) {
       let asked = 0;
       const preview = async () => {
         const n = ++asked;
-        const r = await post('/api/patches/preview', request()).catch(() => ({}));
+        const req = request();
+        delete req.params.rollout; // may be half filled in, and doesn't change what is left out
+        const r = await post('/api/patches/preview', req).catch(() => ({}));
         if (n !== asked) return;
         box.hidden = !r.left_out && !r.message;
         box.innerHTML = r.left_out ? `<h3>Left out by patch rules</h3>${leftOutHTML(r.left_out, 5)}` : `<div class="muted">As things stand: ${esc(r.message || '')}.</div>`;
@@ -1496,6 +1533,48 @@ function viewActions(el) {
   }, 5000);
 }
 
+// A patch rollout's job whose install is done but whose health isn't verified yet.
+const isChecking = (j) => j.status === 'succeeded' && !!j.health && !j.settled_at;
+// The server settles health.reboot within seconds; until then go by the agent's report.
+const awaitsReboot = (j) => !j.health.back_at && !!(j.health.reboot ?? j.result?.reboot);
+function checkText(j) {
+  const h = j.health;
+  if (!h.back_at) return awaitsReboot(j) ? 'Waiting for it to come back from the reboot' : 'Waiting for it to check in again';
+  return h.detail ? `Waiting: ${h.detail}` : 'Checking its services';
+}
+
+// Where a patch rollout is and what it is waiting for.
+function patchWaveHTML(a, jobs) {
+  const ro = a.params.rollout, c = a.counts, n = (l) => plural(l.length, 'endpoint');
+  const line = (t) => `<div class="muted" style="margin-top:10px">${t}</div>`;
+  const pending = jobs.filter((j) => j.status === 'pending'), checking = jobs.filter(isChecking);
+  const installing = (c.queued || 0) + (c.running || 0);
+  const wave = Math.max(0, ...jobs.map((j) => j.wave || 0));
+  const current = jobs.filter((j) => j.wave === wave);
+  if (!pending.length && !installing && !checking.length) return a.note ? '' : line('Rollout complete.');
+  if (!wave && a.not_before > Date.now() / 1000) return line('The rollout has not started yet.');
+  const canaryStage = wave && current.every((j) => j.health?.canary);
+  const later = Math.ceil(pending.length / ro.batch_size);
+  const at = !wave ? 'Not started' : `Wave ${wave}${canaryStage ? ' (canary)' : ''}${later ? ` of about ${wave + later}` : a.note ? '' : ` of ${wave}`}`;
+  const rest = pending.length ? `, ${n(pending)} waiting for a later wave` : '';
+  let why;
+  if (installing || checking.length) {
+    const reboot = checking.filter(awaitsReboot), back = checking.filter((j) => !j.health.back_at && !awaitsReboot(j)), services = checking.filter((j) => j.health.back_at);
+    const bits = [installing && `${plural(installing, 'endpoint')} to finish installing`, reboot.length && `${n(reboot)} to come back from the reboot`,
+      back.length && `${n(back)} to check in again`, services.length && `services on ${n(services)}`].filter(Boolean);
+    why = `Waiting for ${bits.join(', ')}.${pending.length ? ` The next wave starts when this one is healthy${ro.soak_minutes ? `, after a wait of ${soakText(ro.soak_minutes)}` : ''}.` : ''}`;
+  } else {
+    const done = jobs.filter((j) => j.status === 'succeeded' || j.status === 'failed').map((j) => Math.max(j.finished_at, j.settled_at || 0));
+    const next = done.length ? Math.max(...done) + (ro.soak_minutes || 0) * 60 : 0;
+    const needCanary = ro.canaries && !jobs.some((j) => (j.health?.canary ? j.status === 'succeeded' : j.wave));
+    why = next > Date.now() / 1000 ? `This wave is done. The next one starts at ${fmtTime(next)}.`
+      : needCanary ? 'Waiting for a canary endpoint to come online or finish other work.'
+        : 'Waiting for the remaining endpoints to come online or finish other work.';
+    if (next >= a.expires_at) why = `This wave is done. The time for starting installs ends at ${fmtTime(a.expires_at)}, before the next wave is due.`;
+  }
+  return line(`${esc(at + rest)}. ${esc(why)}`);
+}
+
 function viewAction(el, id) {
   el.innerHTML = '<div class="band"><h1>&nbsp;</h1></div>';
   let mounted = false, filter = '';
@@ -1534,10 +1613,14 @@ function viewAction(el, id) {
     }
     const ro = p.rollout;
     if (ro) details.push(['Rollout', `Waves of ${ro.batch_size}, halt after ${ro.max_failures} failure${ro.max_failures === 1 ? '' : 's'}`]);
+    if (ro?.canary_tag) details.push(['Canary', `${ro.canary_tag} (${ro.canaries ? plural(ro.canaries, 'endpoint') : 'none needed these updates'})`]);
+    if (ro?.soak_minutes) details.push(['Wait between waves', soakText(ro.soak_minutes)]);
+    if (ro?.services) details.push(['Services checked', ro.services.join(', ')]);
     $('#a-kv').innerHTML = details.map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join('');
     const c = a.counts;
     let wave = '';
-    if (ro) {
+    if (ro && a.kind === 'patch') wave = patchWaveHTML(a, jobs);
+    else if (ro) {
       const waves = Math.ceil(a.total / ro.batch_size);
       const released = a.total - (c.pending || 0) - (a.note ? (c.cancelled || 0) : 0);
       const active = (c.queued || 0) + (c.running || 0);
@@ -1545,7 +1628,7 @@ function viewAction(el, id) {
         ? `<div class="muted" style="margin-top:10px">Wave ${Math.max(1, Math.ceil(released / ro.batch_size))} of ${waves}${c.pending ? `, ${c.pending} endpoint${c.pending === 1 ? '' : 's'} waiting for a later wave` : ''}. The next wave starts when this one is back on the new build.</div>`
         : '<div class="muted" style="margin-top:10px">Rollout complete.</div>';
     }
-    $('#a-prog').innerHTML = `${a.note ? `<div class="callout" style="margin-bottom:14px"><span><strong>${esc(a.note)}</strong> Check the failed jobs' output, then start a new update for the remaining endpoints.</span></div>` : ''}${progressBar(c, a.total)}${wave}
+    $('#a-prog').innerHTML = `${a.note ? `<div class="callout" style="margin-bottom:14px"><span><strong>${esc(a.note)}</strong> ${a.kind === 'patch' ? (c.failed ? "Check the failed jobs' output, then start a new deployment for the remaining endpoints." : 'Start a new deployment for them, or leave them to the next scheduled run.') : "Check the failed jobs' output, then start a new update for the remaining endpoints."}</span></div>` : ''}${progressBar(c, a.total)}${wave}
       <div class="stat-row" style="margin-top:16px">${['succeeded', 'failed', 'running', 'queued', ...(ro ? ['pending'] : []), 'expired', 'cancelled'].map((s) => `<div class="stat ${c[s] ? '' : 'zero'}"><div class="value">${c[s] || 0}</div><div class="label">${statusPill(s)}</div></div>`).join('')}</div>`;
     $$('#a-filter button').forEach((b) => { $('b', b).textContent = b.dataset.f ? (c[b.dataset.f] || 0) : a.total; });
     $('#a-cancel').hidden = !c.queued && !c.pending;
@@ -1560,7 +1643,7 @@ function viewAction(el, id) {
     const rows = jobs.filter((j) => !filter || j.status === filter);
     $('#a-jobs').innerHTML = rows.length ? rows.map((j) => `<tr>
       <td><a class="name" href="#/endpoints/${esc(j.endpoint_id)}">${esc(j.hostname)}</a>${j.params?.packages ? `<div class="faint small">${esc(j.params.packages.slice(0, 6).join(', '))}${j.params.packages.length > 6 ? '…' : ''}</div>` : ''}</td>
-      <td>${statusPill(j.status)}</td><td class="faint nowrap hide-sm">${j.started_at ? fmtTime(j.started_at) : '–'}</td><td class="faint nowrap hide-sm">${j.finished_at ? fmtTime(j.finished_at) : '–'}</td>
+      <td>${statusPill(j.status)}${isChecking(j) ? `<div class="faint small">${esc(checkText(j))}</div>` : ''}</td><td class="faint nowrap hide-sm">${j.started_at ? fmtTime(j.started_at) : '–'}</td><td class="faint nowrap hide-sm">${j.finished_at ? fmtTime(j.finished_at) : '–'}</td>
       <td class="right"><button class="btn btn-sm btn-row" data-job="${j.id}" type="button">Output</button></td></tr>`).join('')
       : '<tr><td colspan="5"><div class="empty">No jobs in this state.</div></td></tr>';
   }

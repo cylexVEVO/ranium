@@ -80,6 +80,7 @@ func (sp *ScheduleSpec) validate() error {
 		return reqError("the name is too long")
 	}
 	name := ""
+	var patchWaves *proto.PatchRollout
 	switch sp.Kind {
 	case proto.JobPatch:
 		var p proto.PatchParams
@@ -89,8 +90,12 @@ func (sp *ScheduleSpec) validate() error {
 		if err := checkPatchParams(&p); err != nil {
 			return err
 		}
+		var err error
+		if patchWaves, err = patchRolloutParam(sp.Params); err != nil {
+			return err
+		}
 		name = map[string]string{proto.PatchAll: "All updates", proto.PatchSecurity: "Security updates", proto.PatchSelected: "Selected updates"}[p.Mode]
-		sp.Params = json.RawMessage(mustJSON(p))
+		sp.Params = json.RawMessage(mustJSON(patchActionParams{p, patchWaves}))
 	case proto.JobUpdateAgent:
 		name = "Agent updates"
 		if ro, ok := rolloutOf(sp.Params); ok {
@@ -108,6 +113,9 @@ func (sp *ScheduleSpec) validate() error {
 	}
 	if sp.WindowMinutes < 5 || sp.WindowMinutes > 7*24*60 {
 		return reqError("the start window must be between 5 minutes and 7 days")
+	}
+	if patchWaves != nil && patchWaves.SoakMinutes >= sp.WindowMinutes {
+		return reqError("the wait between waves must be shorter than the start window, or only the first wave would run")
 	}
 	switch sp.Freq {
 	case freqOnce:
@@ -282,11 +290,11 @@ func (s *Store) RecordScheduleRun(id, at, actionID int64, result string) error {
 }
 
 // BusyEndpoints lists endpoints with an unfinished job of this kind that is
-// already due.
+// already due, or a patch rollout still checking their health.
 func (s *Store) BusyEndpoints(kind string) (map[string]bool, error) {
 	t := now()
-	rows, err := s.db.Query(`SELECT DISTINCT j.endpoint_id FROM jobs j JOIN actions a ON a.id=j.action_id
-	  WHERE a.kind=? AND (j.status='running' OR (j.status IN ('queued','pending') AND a.not_before<=? AND a.expires_at>?))`, kind, t, t)
+	rows, err := s.db.Query(`SELECT DISTINCT o.endpoint_id FROM jobs o JOIN actions a ON a.id=o.action_id
+	  WHERE a.kind=? AND (o.status='running' OR (o.status IN ('queued','pending') AND a.not_before<=? AND a.expires_at>?) OR `+unsettledPatch+`)`, kind, t, t)
 	if err != nil {
 		return nil, err
 	}
