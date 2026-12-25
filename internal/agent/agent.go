@@ -287,7 +287,7 @@ func (a *Agent) execJob(ctx context.Context, j proto.Job, out io.Writer) (result
 		fmt.Fprintf(out, "Installing updates (mode=%s, reboot=%s) with %s\n", p.Mode, p.Reboot, a.pm.Name())
 		pctx, cancel := context.WithTimeout(ctx, 3*time.Hour)
 		a.pkgMu.Lock()
-		err := a.pm.Install(pctx, p.Mode, p.Packages, out)
+		err := pkgmgr.InstallPatch(pctx, a.pm, p, out)
 		a.pkgMu.Unlock()
 		cancel()
 		fmt.Fprintln(out, "\nRescanning...")
