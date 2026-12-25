@@ -232,6 +232,23 @@ func (s *Store) DeleteSession(tok string) {
 	_, _ = s.db.Exec(`DELETE FROM sessions WHERE token_hash=?`, hashToken(tok))
 }
 
+// SetPassword stores the admin password's hash and ends all sessions except
+// the one with the token keep.
+func (s *Store) SetPassword(hash, keep string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT INTO settings(key,value) VALUES('admin_password_hash',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, hash); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE token_hash<>?`, hashToken(keep)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // --- endpoints --------------------------------------------------------------
 
 // Enroll creates (or re-keys) the endpoint for a machine and returns its credentials.
@@ -701,11 +718,11 @@ const restartGrace = 60
 
 // DispatchJobs atomically claims the endpoint's runnable jobs.
 //
-// Patch and agent-update jobs never overlap on an endpoint: the agent restarts
-// as soon as it has replaced itself, which would kill a running installation,
-// and a reboot after patching would interrupt an agent update. The later one
+// Patch, agent-update and reboot jobs never overlap on an endpoint: a reboot
+// would interrupt a running installation, as would the agent's restart after
+// replacing itself, and a reboot after patching an agent update. The later one
 // stays queued until the earlier one is over. In a patch rollout that includes
-// the health check, which an agent restart would disturb.
+// the health check, which a restart would disturb.
 func (s *Store) DispatchJobs(ctx context.Context, endpointID string) ([]proto.Job, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -715,9 +732,9 @@ func (s *Store) DispatchJobs(ctx context.Context, endpointID string) ([]proto.Jo
 	t := now()
 	rows, err := tx.QueryContext(ctx, `SELECT j.id, a.kind, j.params FROM jobs j JOIN actions a ON a.id=j.action_id
 	   WHERE j.endpoint_id=? AND j.status='queued' AND a.not_before<=? AND a.expires_at>?
-	     AND NOT (a.kind IN ('patch','update_agent') AND EXISTS (
+	     AND NOT (a.kind IN ('patch','update_agent','reboot') AND EXISTS (
 	       SELECT 1 FROM jobs o JOIN actions oa ON oa.id=o.action_id
-	       WHERE o.endpoint_id=j.endpoint_id AND oa.kind IN ('patch','update_agent') AND oa.kind<>a.kind
+	       WHERE o.endpoint_id=j.endpoint_id AND oa.kind IN ('patch','update_agent','reboot') AND oa.kind<>a.kind
 	         AND ((o.status='running' AND (oa.kind='patch' OR o.started_at>?)) OR (o.status IN ('succeeded','failed') AND o.finished_at>?)
 	           OR (oa.kind='patch' AND `+unsettledPatch+`))))
 	   ORDER BY j.id`, endpointID, t, t, t-1800, t-restartGrace)
@@ -725,7 +742,7 @@ func (s *Store) DispatchJobs(ctx context.Context, endpointID string) ([]proto.Jo
 		return nil, err
 	}
 	var jobs []proto.Job
-	exclusive := "" // the first of patch / update_agent found; the other kind waits
+	exclusive := "" // the first of these kinds found; the others wait
 	for rows.Next() {
 		var j proto.Job
 		var p string
@@ -733,7 +750,7 @@ func (s *Store) DispatchJobs(ctx context.Context, endpointID string) ([]proto.Jo
 			rows.Close()
 			return nil, err
 		}
-		if j.Type == proto.JobPatch || j.Type == proto.JobUpdateAgent {
+		if j.Type == proto.JobPatch || j.Type == proto.JobUpdateAgent || j.Type == proto.JobReboot {
 			if exclusive == "" {
 				exclusive = j.Type
 			}

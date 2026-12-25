@@ -6,10 +6,12 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -27,10 +29,11 @@ type Options struct {
 	MetricRetention time.Duration
 	AdminPassword   string // if set, (re)sets the admin password at startup
 	SecureCookies   bool
-	DataDir         string // where update requests go (update.go)
-	UpdateRepo      string // GitHub owner/name to check for releases; empty or "off" disables it
-	UpdaterDir      string // status directory of the update helper; empty if there is none
-	AdvisoryURL     string // where to download security advisories; empty for OSV.dev
+	TrustedProxies  []netip.Prefix // whose X-Forwarded-For is believed
+	DataDir         string         // where update requests go (update.go)
+	UpdateRepo      string         // GitHub owner/name to check for releases; empty or "off" disables it
+	UpdaterDir      string         // status directory of the update helper; empty if there is none
+	AdvisoryURL     string         // where to download security advisories; empty for OSV.dev
 }
 
 type Server struct {
@@ -95,12 +98,14 @@ func (s *Server) bootstrap() error {
 		log.Printf(" Change them with --admin-password or RANIUM_ADMIN_PASSWORD.")
 		log.Printf("================================================================")
 	}
-	if pw != "" {
+	// Setting the same password again, as at every start with
+	// RANIUM_ADMIN_PASSWORD, must not end the sessions.
+	if pw != "" && bcrypt.CompareHashAndPassword([]byte(hash), []byte(pw)) != nil {
 		h, err := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
 		if err != nil {
 			return err
 		}
-		return s.st.SetSetting("admin_password_hash", string(h))
+		return s.st.SetPassword(string(h), "")
 	}
 	return nil
 }
@@ -285,7 +290,11 @@ func (f *failLimiter) blocked(ip string) bool {
 			keep = append(keep, t)
 		}
 	}
-	f.m[ip] = keep
+	if len(keep) == 0 {
+		delete(f.m, ip)
+	} else {
+		f.m[ip] = keep
+	}
 	return len(keep) >= 10
 }
 
@@ -295,12 +304,54 @@ func (f *failLimiter) add(ip string) {
 	f.mu.Unlock()
 }
 
-func clientIP(r *http.Request) string {
-	h := r.RemoteAddr
-	if i := strings.LastIndex(h, ":"); i > 0 {
-		h = h[:i]
+// ParseProxies reads a comma-separated list of addresses and CIDR ranges.
+func ParseProxies(list string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, f := range strings.Split(list, ",") {
+		if f = strings.TrimSpace(f); f == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(f)
+		if err != nil {
+			a, aerr := netip.ParseAddr(f)
+			if aerr != nil {
+				return nil, fmt.Errorf("trusted proxy %q: want an IP address or CIDR range", f)
+			}
+			p = netip.PrefixFrom(a, a.BitLen())
+		}
+		out = append(out, p)
 	}
-	return h
+	return out, nil
+}
+
+func (s *Server) trustedProxy(a netip.Addr) bool {
+	for _, p := range s.opt.TrustedProxies {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// clientIP is the address of the client, seen through trusted proxies. Each
+// proxy appends the address it was contacted from to X-Forwarded-For, so the
+// last one that isn't a trusted proxy counts; anything before it could be made
+// up by the client.
+func (s *Server) clientIP(r *http.Request) string {
+	ap, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	ip := ap.Addr().Unmap()
+	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	for i := len(hops) - 1; i >= 0 && s.trustedProxy(ip); i-- {
+		a, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
+		if err != nil {
+			break
+		}
+		ip = a.Unmap()
+	}
+	return ip.String()
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
@@ -308,8 +359,11 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	if s.fail.blocked(ip) {
+		if r.Header.Get("X-Forwarded-For") != "" && len(s.opt.TrustedProxies) == 0 {
+			log.Printf("logins from %s are blocked after too many failures; if that is your reverse proxy, set --trusted-proxies", ip)
+		}
 		httpError(w, http.StatusTooManyRequests, "too many failed attempts; try again later")
 		return
 	}
@@ -366,7 +420,12 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 		serverError(w, err)
 		return
 	}
-	if err := s.st.SetSetting("admin_password_hash", string(h)); err != nil {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	if err := s.st.SetPassword(string(h), c.Value); err != nil {
 		serverError(w, err)
 		return
 	}

@@ -36,6 +36,7 @@ func main() {
 	interval := flag.Duration("checkin-interval", 30*time.Second, "agent metrics check-in interval")
 	retention := flag.Duration("metric-retention", 7*24*time.Hour, "how long to keep metric history")
 	secure := flag.Bool("secure-cookies", os.Getenv("RANIUM_SECURE_COOKIES") == "1", "mark session cookies Secure (set when behind a TLS-terminating proxy)")
+	proxies := flag.String("trusted-proxies", env("RANIUM_TRUSTED_PROXIES", ""), "comma-separated addresses or CIDR ranges of reverse proxies whose X-Forwarded-For header is used for login rate limiting")
 	updateRepo := flag.String("update-repo", env("RANIUM_UPDATE_REPO", server.DefaultUpdateRepo), "GitHub repository to check for new releases, or \"off\"")
 	advisoryURL := flag.String("advisory-url", env("RANIUM_ADVISORY_URL", server.DefaultAdvisoryURL), "where to download security advisories once they are turned on in Settings: OSV.dev's export or a mirror of it")
 	version := flag.Bool("version", false, "print the version and exit")
@@ -45,6 +46,10 @@ func main() {
 		return
 	}
 
+	trusted, err := server.ParseProxies(*proxies)
+	if err != nil {
+		log.Fatal(err)
+	}
 	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
 		log.Fatal(err)
 	}
@@ -56,7 +61,7 @@ func main() {
 
 	srv, err := server.New(st, server.Options{
 		PublicURL: *publicURL, AgentsDir: *agentsDir, CheckinInterval: *interval,
-		MetricRetention: *retention, AdminPassword: *adminPW, SecureCookies: *secure,
+		MetricRetention: *retention, AdminPassword: *adminPW, SecureCookies: *secure, TrustedProxies: trusted,
 		DataDir: *dataDir, UpdateRepo: *updateRepo, UpdaterDir: os.Getenv("RANIUM_UPDATER_DIR"), // set by install.sh
 		AdvisoryURL: *advisoryURL,
 	})

@@ -37,6 +37,7 @@ type program struct {
 func (p *program) Start(service.Service) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	p.cancel, p.done = cancel, make(chan struct{})
+	agent.AllowSlowStop()
 	go func() {
 		defer close(p.done)
 		a := agent.New(p.cfg)
@@ -100,8 +101,10 @@ func main() {
 			log.Fatalf("write config: %v", err)
 		}
 		s := mustService(&program{cfg: cfg}, *cfgPath)
+		fmt.Println("Stopping the agent if it is running; an installation in progress finishes first.")
 		_ = s.Stop()
 		_ = s.Uninstall()
+		agent.AllowSlowStop()
 		if err := s.Install(); err != nil {
 			log.Fatalf("install service: %v", err)
 		}
@@ -116,6 +119,7 @@ func main() {
 		if err := s.Uninstall(); err != nil {
 			log.Fatalf("uninstall: %v", err)
 		}
+		agent.RemoveSlowStop()
 		fmt.Println("ranium-agent service removed. Config left at", *cfgPath)
 
 	case "run":

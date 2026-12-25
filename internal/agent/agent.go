@@ -34,8 +34,10 @@ type Agent struct {
 	col   *collector
 	pkgMu sync.Mutex // one package-manager operation at a time
 
-	mu       sync.Mutex
+	mu       sync.Mutex // also guards cfg.Token
 	interval time.Duration
+
+	patches sync.WaitGroup // patch jobs whose result isn't reported yet
 
 	// Service is true when running under a service manager. On Windows the
 	// agent relies on it to restart after a self-update.
@@ -71,12 +73,13 @@ func New(cfg *Config) *Agent {
 	}
 }
 
-// Run blocks until ctx is cancelled.
+// Run blocks until ctx is cancelled and running installations are over.
 func (a *Agent) Run(ctx context.Context) error {
 	log.Printf("ranium-agent %s starting (package manager: %s, server: %s)", Version, a.pm.Name(), a.cfg.ServerURL)
 	cleanupOldBinary()
+	defer a.patches.Wait()
 	for ctx.Err() == nil {
-		if a.cfg.Token == "" {
+		if a.token() == "" {
 			if err := a.enroll(ctx); err != nil {
 				log.Printf("enroll failed: %v (retrying in 30s)", err)
 				sleep(ctx, 30*time.Second)
@@ -86,7 +89,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		err := a.session(ctx)
 		if errors.Is(err, errUnauthorized) {
 			log.Printf("server rejected agent token; re-enrolling")
-			a.cfg.Token, a.cfg.EndpointID = "", ""
+			a.setCredentials("", "")
 			continue
 		}
 	}
@@ -96,10 +99,14 @@ func (a *Agent) Run(ctx context.Context) error {
 // session runs the check-in, polling and scanning loops until one fails with errUnauthorized.
 func (a *Agent) session(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	polled := make(chan struct{})
+	defer func() {
+		cancel()
+		<-polled // no more jobs start, so Run can wait for the ones there are
+	}()
 	errc := make(chan error, 5)
 	go func() { errc <- a.checkinLoop(ctx) }()
-	go func() { errc <- a.pollLoop(ctx) }()
+	go func() { defer close(polled); errc <- a.pollLoop(ctx) }()
 	go func() { errc <- a.scanLoop(ctx) }()
 	go func() { errc <- a.softwareLoop(ctx) }()
 	go func() { errc <- a.hardeningLoop(ctx) }()
@@ -109,6 +116,18 @@ func (a *Agent) session(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func (a *Agent) token() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.cfg.Token
+}
+
+func (a *Agent) setCredentials(id, token string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.cfg.EndpointID, a.cfg.Token = id, token
 }
 
 func (a *Agent) enroll(ctx context.Context) error {
@@ -123,7 +142,7 @@ func (a *Agent) enroll(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	a.cfg.EndpointID, a.cfg.Token = resp.EndpointID, resp.Token
+	a.setCredentials(resp.EndpointID, resp.Token)
 	if err := a.cfg.Save(); err != nil {
 		log.Printf("warning: could not persist config: %v", err)
 	}
@@ -179,6 +198,9 @@ func (a *Agent) pollLoop(ctx context.Context) error {
 			continue
 		}
 		for _, j := range resp.Jobs {
+			if j.Type == proto.JobPatch {
+				a.patches.Add(1)
+			}
 			go a.runJob(ctx, j)
 		}
 		if resp.LiveProcesses {
@@ -259,6 +281,9 @@ func (a *Agent) runJob(ctx context.Context, j proto.Job) {
 		result, after, err = a.execJob(ctx, j, out)
 		return result, err
 	})
+	if j.Type == proto.JobPatch {
+		a.patches.Done()
+	}
 	if after != nil {
 		after()
 	}
@@ -294,12 +319,20 @@ func (a *Agent) runJobWith(ctx context.Context, j proto.Job, exec func(context.C
 		res.Status = proto.StatusFailed
 	}
 	res.Output = out.String()
+	rctx := ctx
+	if ctx.Err() != nil {
+		// The agent is stopping, or was removed from the server. Still try to
+		// say how it went, without holding things up for long.
+		var cancel context.CancelFunc
+		rctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+	}
 	// Results matter; retry a few times if the server is briefly unreachable.
 	for i := 0; i < 5; i++ {
-		if err := a.do(ctx, "POST", fmt.Sprintf("/api/agent/jobs/%d/result", j.ID), res, nil); err == nil || errors.Is(err, errUnauthorized) {
+		if err := a.do(rctx, "POST", fmt.Sprintf("/api/agent/jobs/%d/result", j.ID), res, nil); err == nil || errors.Is(err, errUnauthorized) {
 			break
 		}
-		if !sleep(ctx, time.Duration(i+1)*5*time.Second) {
+		if !sleep(rctx, time.Duration(i+1)*5*time.Second) {
 			break
 		}
 	}
@@ -320,8 +353,14 @@ func (a *Agent) execJob(ctx context.Context, j proto.Job, out io.Writer) (result
 			return nil, nil, err
 		}
 		fmt.Fprintf(out, "Installing updates (mode=%s, reboot=%s) with %s\n", p.Mode, p.Reboot, a.pm.Name())
-		pctx, cancel := context.WithTimeout(ctx, 3*time.Hour)
 		a.pkgMu.Lock()
+		if ctx.Err() != nil {
+			a.pkgMu.Unlock()
+			return nil, nil, fmt.Errorf("the agent stopped before the installation started")
+		}
+		// Not cancelled with ctx: killing a package manager halfway can leave
+		// packages broken. Run waits for it instead.
+		pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Hour)
 		err := pkgmgr.InstallPatch(pctx, a.pm, p, out)
 		a.pkgMu.Unlock()
 		cancel()
@@ -331,9 +370,12 @@ func (a *Agent) execJob(ctx context.Context, j proto.Job, out io.Writer) (result
 		if err != nil {
 			return nil, nil, err
 		}
-		need := a.pm.RebootRequired(ctx)
-		reboot := p.Reboot == proto.RebootAlways || (p.Reboot == proto.RebootIfRequired && need)
+		need := a.pm.RebootRequired(context.WithoutCancel(ctx))
+		wanted := p.Reboot == proto.RebootAlways || (p.Reboot == proto.RebootIfRequired && need)
+		reboot := wanted && ctx.Err() == nil
 		switch {
+		case wanted && !reboot:
+			fmt.Fprintln(out, "Not rebooting: the agent is stopping or was removed from the server.")
 		case reboot:
 			fmt.Fprintln(out, "Rebooting in 10 seconds.")
 		case need:
@@ -349,6 +391,16 @@ func (a *Agent) execJob(ctx context.Context, j proto.Job, out io.Writer) (result
 		return nil, nil, a.checkHardening(ctx, out)
 
 	case proto.JobReboot:
+		// The server holds reboots back while it knows of a patch job. This
+		// also covers one it has given up on.
+		if !a.pkgMu.TryLock() {
+			fmt.Fprintln(out, "Waiting for a package operation to finish.")
+			a.pkgMu.Lock()
+		}
+		a.pkgMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		fmt.Fprintln(out, "Rebooting in 10 seconds.")
 		return nil, a.rebootNow, nil
 
@@ -393,10 +445,15 @@ func (a *Agent) execJob(ctx context.Context, j proto.Job, out io.Writer) (result
 	return nil, nil, fmt.Errorf("unsupported job type %q", j.Type)
 }
 
+// rebootNow restarts the machine once no package operation or device job is
+// running, and keeps new ones from starting while it goes down.
 func (a *Agent) rebootNow() {
 	time.Sleep(10 * time.Second)
-	a.deviceMu.Lock()
+	a.deviceMu.Lock() // before pkgMu, as when the agent restarts itself
 	defer a.deviceMu.Unlock()
+	a.pkgMu.Lock()
+	defer a.pkgMu.Unlock()
+	defer time.Sleep(5 * time.Minute) // normally the machine is gone by then
 	log.Printf("rebooting as requested by server")
 	if runtime.GOOS == "windows" {
 		_ = exec.Command("shutdown.exe", "/r", "/t", "0", "/c", "Ranium: reboot requested by administrator").Run()
@@ -435,8 +492,9 @@ func (a *Agent) doTimeout(ctx context.Context, timeout time.Duration, method, pa
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "ranium-agent/"+Version)
-	if a.cfg.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+a.cfg.Token)
+	token := a.token()
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	device, _ := ctx.Value(deviceKey{}).(string)
 	if device != "" {
@@ -453,7 +511,7 @@ func (a *Agent) doTimeout(ctx context.Context, timeout time.Duration, method, pa
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized && a.cfg.Token != "" {
+	if resp.StatusCode == http.StatusUnauthorized && token != "" {
 		return errUnauthorized
 	}
 	if resp.StatusCode == http.StatusGone && device != "" {

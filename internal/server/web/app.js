@@ -1815,7 +1815,7 @@ function viewSettings(el) {
       const f = new FormData(e.target);
       try {
         await post('/api/settings/password', { current: f.get('current'), new: f.get('new') });
-        e.target.reset(); $('#s-pw-err').textContent = ''; toast('Password updated', 'ok');
+        e.target.reset(); $('#s-pw-err').textContent = ''; toast('Password updated. Other sessions were signed out.', 'ok');
       } catch (err) { $('#s-pw-err').textContent = err.message; }
     });
   };
