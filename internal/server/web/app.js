@@ -26,6 +26,7 @@ const ICONS = {
   tag: '<path d="M2.5 2.5h5l6 6-5 5-6-6zM5.5 5.5v.1"/>',
   more: '<path d="M3.5 8h.1M8 8h.1M12.5 8h.1" stroke-width="2.5"/>',
   info: '<circle cx="8" cy="8" r="6"/><path d="M8 7.5V11M8 5v.1"/>',
+  belloff: '<path d="M4.5 6.5c0 3-1.5 4-1.5 5h8M6.3 3.2a3.5 3.5 0 0 1 5.2 3c0 1 .2 1.8.5 2.5M6.8 13.8h2.4M2.5 2.5l11 11"/>',
 };
 const icon = (name, cls = '') => `<svg class="i ${cls}" viewBox="0 0 16 16" aria-hidden="true">${ICONS[name]}</svg>`;
 
@@ -87,6 +88,8 @@ function osLabel(info = {}) {
 const onlinePill = (e) => (e.online
   ? '<span class="pill"><span class="dot good"></span>Online</span>'
   : `<span class="pill faint" title="Last seen ${esc(fmtTime(e.last_seen))}"><span class="dot"></span>Offline ${esc(ago(e.last_seen))}</span>`);
+
+const offlineAlertsOff = (e) => (e.notify_offline ? '' : `<span class="pill faint alerts-off" title="No notification is sent when this endpoint goes offline or comes back">${icon('belloff')}Offline alerts off</span>`);
 
 function meter(v) {
   const cls = level(v);
@@ -580,6 +583,28 @@ function tagsModal(endpoints, onDone) {
   });
 }
 
+function offlineAlertsModal(endpoints, onDone) {
+  const off = endpoints.filter((e) => !e.notify_offline).length;
+  const n = endpoints.length;
+  const now = off === 0 ? 'on' : off === n ? 'off' : `off for ${off} of ${n}`;
+  modal({
+    title: `Offline alerts for ${plural(n, 'endpoint')}`,
+    body: `<p class="muted">Currently ${now}. Useful to turn off for machines that go offline all the time, such as laptops.</p><div class="radio-cards">
+      <label class="radio-card"><input type="radio" name="alerts" value="off" ${off === n ? '' : 'checked'}><div>Turn off<small>No notification when they go offline or come back. Other notifications are still sent.</small></div></label>
+      <label class="radio-card"><input type="radio" name="alerts" value="on" ${off === n ? 'checked' : ''}><div>Turn on<small>Applies from the next time each one goes offline.</small></div></label></div><div class="form-error"></div>`,
+    foot: '<button class="btn" data-close type="button">Cancel</button><button class="btn btn-primary" data-go type="button">Save</button>',
+    onMount: (el, close) => {
+      $('[data-go]', el).addEventListener('click', async () => {
+        const on = $('input[name=alerts]:checked', el).value === 'on';
+        try {
+          await api('PATCH', '/api/endpoints', { endpoint_ids: endpoints.map((e) => e.id), notify_offline: on });
+          close(); toast(`Offline alerts turned ${on ? 'on' : 'off'} for ${plural(n, 'endpoint')}`, 'ok'); onDone && onDone();
+        } catch (err) { $('.form-error', el).textContent = err.message; }
+      });
+    },
+  });
+}
+
 // ---------------------------------------------------------------- router
 let current = null; // { cleanup }
 const routes = [
@@ -751,7 +776,7 @@ function viewEndpoints(el) {
   el.innerHTML = `<div class="band"><div class="page-head"><h1>Endpoints</h1><span class="sub" id="e-count"></span></div></div>
     <div class="body"><div class="toolbar">
       <input class="search" type="search" placeholder="Search hostname, IP, OS…" id="f-q">
-      <select id="f-status"><option value="">All statuses</option><option value="online">Online</option><option value="offline">Offline</option><option value="updates">Needs updates</option><option value="security">Needs security updates</option><option value="reboot">Reboot pending</option><option value="agent">Agent update available</option></select>
+      <select id="f-status"><option value="">All statuses</option><option value="online">Online</option><option value="offline">Offline</option><option value="updates">Needs updates</option><option value="security">Needs security updates</option><option value="reboot">Reboot pending</option><option value="agent">Agent update available</option><option value="alerts-off">Offline alerts off</option></select>
       <select id="f-os"><option value="">All OS</option><option value="linux">Linux</option><option value="windows">Windows</option></select>
       <select id="f-pm"><option value="">All package managers</option><option>apt</option><option>dnf</option><option>apk</option><option>windows</option></select>
       <select id="f-tag"><option value="">All tags</option></select>
@@ -762,6 +787,7 @@ function viewEndpoints(el) {
       <button class="btn btn-sm" data-act="scan" type="button">Scan for updates</button>
       <button class="btn btn-sm" data-act="ask" type="button">Ask a question…</button>
       <button class="btn btn-sm" data-act="tag" type="button">Tag…</button>
+      <button class="btn btn-sm" data-act="offline_alerts" type="button">Offline alerts…</button>
       <button class="btn btn-sm" data-act="update_agent" type="button">Update agent…</button>
       <button class="btn btn-sm btn-danger" data-act="reboot" type="button">Reboot…</button>
       <button class="btn btn-sm btn-ghost" data-act="clear" type="button" aria-label="Clear selection" title="Clear selection">${icon('close')}</button>
@@ -788,6 +814,7 @@ function viewEndpoints(el) {
         case 'security': return e.security_count > 0;
         case 'reboot': return e.reboot_required;
         case 'agent': return e.agent_update_available;
+        case 'alerts-off': return !e.notify_offline;
       }
       return true;
     });
@@ -823,7 +850,7 @@ function viewEndpoints(el) {
       const upd = e.update_count
         ? `<span class="num">${e.update_count}</span>${e.security_count ? `<span class="sec-count">${e.security_count} security</span>` : ''}`
         : (e.scanned_at ? `<span class="pill good-text" style="gap:5px">${icon('check')}Up to date</span>` : '<span class="faint">Not scanned</span>');
-      const under = `${e.reboot_required ? `<span class="badge warning">${icon('restart')}Reboot</span>` : ''}${e.agent_update_available ? '<span class="badge info" title="This server distributes a different agent build">Agent update</span>' : ''}${e.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join('')}`;
+      const under = `${e.reboot_required ? `<span class="badge warning">${icon('restart')}Reboot</span>` : ''}${e.agent_update_available ? '<span class="badge info" title="This server distributes a different agent build">Agent update</span>' : ''}${e.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join('')}${offlineAlertsOff(e)}`;
       const on = st.selected.has(e.id);
       return `<tr class="clickable ${on ? 'sel' : ''}" data-href="#/endpoints/${esc(e.id)}">
         <td class="check"><input type="checkbox" data-sel="${esc(e.id)}" ${on ? 'checked' : ''} aria-label="Select ${esc(e.hostname)}"></td>
@@ -879,6 +906,7 @@ function viewEndpoints(el) {
     }
     if (act === 'patch') patchModal({ target: `${label} selected`, endpointIds: ids, count: ids.length });
     if (act === 'tag') tagsModal(eps, load);
+    if (act === 'offline_alerts') offlineAlertsModal(eps, load);
     if (act === 'ask') { handoff.questionTargets = eps.map((x) => ({ id: x.id, hostname: x.hostname })); location.hash = '#/interact'; }
   });
   return poller(load, 5000);
@@ -904,6 +932,7 @@ function viewEndpoint(el, id) {
               <button role="menuitem" data-act="patch" type="button">Deploy patches…</button>
               <button role="menuitem" data-act="update_agent" type="button" hidden>Update agent…</button>
               <button role="menuitem" data-act="reboot" type="button">Reboot…</button>
+              <button role="menuitem" data-act="offline_alerts" type="button">Turn off offline alerts</button>
               <hr>
               <button role="menuitem" class="btn-danger" data-act="delete" type="button">Remove endpoint…</button>
             </div>
@@ -966,6 +995,14 @@ function viewEndpoint(el, id) {
       if (act === 'update_agent') { if (await simpleAction('update_agent', [id], ep.hostname)) setTimeout(loadJobs, 800); }
       if (act === 'patch') patchModal({ target: ep.hostname, endpointIds: [id], count: 1 });
       if (act === 'tags') tagsModal([ep], load);
+      if (act === 'offline_alerts') {
+        const on = !ep.notify_offline;
+        try {
+          await api('PATCH', `/api/endpoints/${id}`, { notify_offline: on });
+          toast(`Offline alerts turned ${on ? 'on' : 'off'} for ${ep.hostname}`, 'ok');
+          load();
+        } catch (err) { toast(err.message, 'error'); }
+      }
       if (act === 'install-selected') {
         const pk = ep.updates.filter((u) => st.selected.has(u.id)).map((u) => ({ id: u.id, label: u.name }));
         patchModal({ target: ep.hostname, endpointIds: [id], packages: pk, count: 1 });
@@ -1016,7 +1053,8 @@ function viewEndpoint(el, id) {
     st.ep = e;
     const i = e.info, m = e.metrics || {};
     $('#ep-name').textContent = e.hostname;
-    $('#ep-status').innerHTML = `${onlinePill(e)} ${e.reboot_required ? `<span class="badge warning">${icon('restart')}Reboot pending</span>` : ''} ${e.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join('')}`;
+    $('#ep-status').innerHTML = `${onlinePill(e)} ${e.reboot_required ? `<span class="badge warning">${icon('restart')}Reboot pending</span>` : ''} ${e.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join('')} ${offlineAlertsOff(e)}`;
+    $('[data-act=offline_alerts]', el).textContent = `Turn ${e.notify_offline ? 'off' : 'on'} offline alerts`;
     $('#ep-info').innerHTML = [
       ['OS', osLabel(i)], ['Kernel', i.kernel_version], ['Architecture', i.arch], ['Package manager', i.pkg_manager],
       ['CPU', `${i.cpu_model || '–'}${i.cpu_cores ? ` (${i.cpu_cores} threads)` : ''}`], ['Memory', fmtBytes(i.mem_total)],
@@ -1550,7 +1588,7 @@ function viewSettings(el) {
       <label>Webhook<input type="password" name="webhook" autocomplete="off" spellcheck="false" ${n.configured ? '' : 'required'}
         placeholder="${n.configured ? `Connected, ends in ${esc(n.webhook_hint)}. Paste another to replace it` : 'https://api.brrr.now/v1/…, from the brrr app'}"></label>
       <div><div class="field-label">Notify me about</div><div class="radio-cards">
-        ${n.events.map((ev) => `<label class="radio-card"><input type="checkbox" name="${esc(ev.key)}" ${ev.enabled ? 'checked' : ''}><div>${esc(ev.label)}<small>${esc(ev.description)}</small></div></label>`).join('')}
+        ${n.events.map((ev) => `<label class="radio-card"><input type="checkbox" name="${esc(ev.key)}" ${ev.enabled ? 'checked' : ''}><div>${esc(ev.label)}<small>${esc(ev.description)}${ev.key === 'endpoint_offline' && n.offline_muted ? `. <a href="#/endpoints?filter=alerts-off">Turned off for ${plural(n.offline_muted, 'endpoint')}</a>` : ''}</small></div></label>`).join('')}
       </div></div>
       <label class="inline">Report an endpoint offline after <input type="number" name="offline_minutes" min="1" max="1440" required value="${n.offline_minutes}" style="width:80px"> minutes</label>
       ${n.links ? '' : '<p class="muted small">Start the server with <code>--public-url</code> to have notifications open the console when tapped.</p>'}

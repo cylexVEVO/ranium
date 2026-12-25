@@ -131,6 +131,10 @@ type brrrMessage struct {
 	Message  string `json:"message"`
 	ThreadID string `json:"thread_id,omitempty"`
 	OpenURL  string `json:"open_url,omitempty"`
+
+	// refresh, if set, brings the message up to date before each delivery
+	// attempt. It returns false if there is nothing left to say.
+	refresh func() (brrrMessage, bool, error)
 }
 
 type notifier struct {
@@ -255,7 +259,16 @@ func (n *notifier) deliverOne(ctx context.Context, m brrrMessage) {
 			if c.Secret == "" {
 				return
 			}
-			err = n.send(ctx, c.Secret, m)
+			cur, ok := m, true
+			if m.refresh != nil {
+				cur, ok, err = m.refresh()
+			}
+			if err == nil {
+				if !ok {
+					return
+				}
+				err = n.send(ctx, c.Secret, cur)
+			}
 		}
 		if ctx.Err() != nil {
 			return
@@ -277,11 +290,17 @@ func (n *notifier) deliverOne(ctx context.Context, m brrrMessage) {
 	}
 }
 
-func (n *notifier) push(m brrrMessage, path string) {
+// complete clips the message and links it to a page of the console.
+func (n *notifier) complete(m brrrMessage, path string) brrrMessage {
 	m.Title, m.Message = clip(m.Title, 120), clip(m.Message, 1000)
 	if n.publicURL != "" {
 		m.OpenURL = n.publicURL + "/#" + path
 	}
+	return m
+}
+
+func (n *notifier) push(m brrrMessage, path string) {
+	m = n.complete(m, path)
 	select {
 	case n.queue <- m:
 	default:
@@ -316,7 +335,8 @@ func (n *notifier) check(at time.Time) error {
 // alertState is what an endpoint's last check saw.
 type alertState struct {
 	Offline  bool     `json:"offline,omitempty"`
-	Disks    []string `json:"disks,omitempty"` // mounts already reported as full
+	Silent   bool     `json:"silent,omitempty"` // don't report this outage or its end
+	Disks    []string `json:"disks,omitempty"`  // mounts already reported as full
 	Security int      `json:"security,omitempty"`
 	Load     bool     `json:"load,omitempty"` // usage was judged before; the first time is the baseline
 	CPU      bool     `json:"cpu,omitempty"`  // usage already reported as high
@@ -352,7 +372,7 @@ func (n *notifier) checkEndpoints(c notifySettings, at time.Time, offlineAfter t
 			_ = json.Unmarshal([]byte(raw), &old)
 		}
 		host := orDefault(e.Hostname, e.ID)
-		cur := alertState{Offline: old.Offline, Disks: old.Disks, Security: e.SecurityCount, Load: old.Load, CPU: old.CPU, Memory: old.Memory}
+		cur := alertState{Offline: old.Offline, Silent: old.Silent, Disks: old.Disks, Security: e.SecurityCount, Load: old.Load, CPU: old.CPU, Memory: old.Memory}
 
 		switch {
 		case e.Online:
@@ -360,6 +380,11 @@ func (n *notifier) checkEndpoints(c notifySettings, at time.Time, offlineAfter t
 		case !quiet && e.LastSeen <= at.Add(-offlineAfter).Unix():
 			cur.Offline = true
 		}
+		// Changing the endpoint's setting while it is offline silences the
+		// rest of the outage either way: turning alerts on must send neither
+		// a late "offline" nor a "back online" for something never reported.
+		changedOffline := e.notifyOfflineChanged > e.LastSeen+int64(n.onlineAfter.Seconds())
+		cur.Silent = !e.Online && (old.Silent || !e.NotifyOffline || changedOffline)
 		if e.Online {
 			cur.Disks = nil
 			for _, d := range e.Metrics.Disks {
@@ -388,10 +413,10 @@ func (n *notifier) checkEndpoints(c notifySettings, at time.Time, offlineAfter t
 			}
 		}
 		if known {
-			if cur.Offline && !old.Offline {
+			if cur.Offline && !old.Offline && !cur.Silent {
 				offline = append(offline, notice{e.ID, host, host})
 			}
-			if old.Offline && !cur.Offline {
+			if old.Offline && !cur.Offline && !old.Silent && e.NotifyOffline {
 				back = append(back, notice{e.ID, host, host})
 			}
 			if cur.Security > old.Security {
@@ -412,15 +437,35 @@ func (n *notifier) checkEndpoints(c notifySettings, at time.Time, offlineAfter t
 		if len(ns) == 0 || !c.enabled(event) {
 			return
 		}
-		title, path := one, "/endpoints/"+ns[0].id
-		if len(ns) > 1 {
-			title, path = fmt.Sprintf(many, len(ns)), "/endpoints"
+		compose := func(ns []notice) (brrrMessage, string) {
+			title, path := one, "/endpoints/"+ns[0].id
+			if len(ns) > 1 {
+				title, path = fmt.Sprintf(many, len(ns)), "/endpoints"
+			}
+			texts := make([]string, len(ns))
+			for i, x := range ns {
+				texts[i] = x.text
+			}
+			return brrrMessage{Title: title, Message: listSome(texts, sep), ThreadID: "ranium-" + event}, path
 		}
-		texts := make([]string, len(ns))
-		for i, x := range ns {
-			texts[i] = x.text
+		m, path := compose(ns)
+		if event == eventOffline {
+			// Offline alerts may be turned off for some of these endpoints
+			// while the message waits. If they are on again by now, the
+			// news is still old.
+			m.refresh = func() (brrrMessage, bool, error) {
+				changed, err := n.st.notifyOfflineChangedSince(at)
+				if err != nil {
+					return brrrMessage{}, false, err
+				}
+				left := slices.DeleteFunc(slices.Clone(ns), func(x notice) bool { return changed[x.id] })
+				if len(left) == 0 {
+					return brrrMessage{}, false, nil
+				}
+				return n.complete(compose(left)), true, nil
+			}
 		}
-		n.push(brrrMessage{Title: title, Message: listSome(texts, sep), ThreadID: "ranium-" + event}, path)
+		n.push(m, path)
 	}
 	send(eventOffline, "Endpoint offline", "%d endpoints offline", ", ", offline)
 	send(eventOffline, "Endpoint back online", "%d endpoints back online", ", ", back)
@@ -521,6 +566,31 @@ func (s *Store) alertStates() (map[string]string, error) {
 	return out, rows.Err()
 }
 
+// notifyOfflineChangedSince returns the endpoints whose offline notifications
+// were turned on or off since t.
+func (s *Store) notifyOfflineChangedSince(t time.Time) (map[string]bool, error) {
+	rows, err := s.db.Query(`SELECT id FROM endpoints WHERE notify_offline_changed>=?`, t.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
+// offlineMuted counts the endpoints whose offline notifications are off.
+func (s *Store) offlineMuted() (n int, err error) {
+	err = s.db.QueryRow(`SELECT count(*) FROM endpoints WHERE notify_offline=0`).Scan(&n)
+	return n, err
+}
+
 type averageLoad struct {
 	cpu, mem float64
 	first    int64 // oldest sample in the window
@@ -616,6 +686,10 @@ func (s *Server) notifyView() (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	muted, err := s.st.offlineMuted()
+	if err != nil {
+		return nil, err
+	}
 	hint := ""
 	if c.Secret != "" {
 		hint = c.Secret[len(c.Secret)-4:]
@@ -626,7 +700,7 @@ func (s *Server) notifyView() (map[string]any, error) {
 	}
 	sent, lastErr := s.notif.status()
 	return map[string]any{
-		"configured": c.Secret != "", "webhook_hint": hint, "events": events, "offline_minutes": c.OfflineMinutes,
+		"configured": c.Secret != "", "webhook_hint": hint, "events": events, "offline_minutes": c.OfflineMinutes, "offline_muted": muted,
 		"last_sent": sent, "last_error": lastErr, "links": s.opt.PublicURL != "",
 	}, nil
 }
