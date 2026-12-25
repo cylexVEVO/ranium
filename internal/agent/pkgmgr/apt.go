@@ -13,7 +13,9 @@ import (
 )
 
 // Apt manages Debian/Ubuntu systems.
-type Apt struct{}
+type Apt struct {
+	pins []string // options pointing apt at a preferences file with patch rules (policy.go)
+}
 
 var aptEnv = append([]string{"DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a", "APT_LISTCHANGES_FRONTEND=none"}, cLocale...)
 
@@ -61,11 +63,19 @@ func parseAptUpgradable(out string) []proto.Update {
 	return ups
 }
 
+// refresh updates the package lists, except when patch rules are in force: those
+// were checked against the lists as they are.
+func (a Apt) refresh(ctx context.Context, log io.Writer) {
+	if len(a.pins) == 0 {
+		_ = run(ctx, log, aptEnv, "apt-get", "update", "-q")
+	}
+}
+
 func (a Apt) Install(ctx context.Context, mode string, ids []string, log io.Writer) error {
 	switch mode {
 	case proto.PatchAll:
-		_ = run(ctx, log, aptEnv, "apt-get", "update", "-q")
-		args := append([]string{"upgrade", "--with-new-pkgs"}, aptOpts...)
+		a.refresh(ctx, log)
+		args := append(append([]string{"upgrade", "--with-new-pkgs"}, aptOpts...), a.pins...)
 		out, err := runCapture(ctx, log, aptEnv, "apt-get", args...)
 		if err != nil {
 			return err
@@ -85,7 +95,7 @@ func (a Apt) Install(ctx context.Context, mode string, ids []string, log io.Writ
 		if err := checkNames(kept); err != nil {
 			return err
 		}
-		return a.upgradeNamed(ctx, log, kept, false)
+		return a.upgradeNamed(ctx, log, kept, false, false)
 	case proto.PatchSecurity:
 		ups, err := a.Scan(ctx, log)
 		if err != nil {
@@ -97,24 +107,26 @@ func (a Apt) Install(ctx context.Context, mode string, ids []string, log io.Writ
 			return nil
 		}
 	case proto.PatchSelected:
-		_ = run(ctx, log, aptEnv, "apt-get", "update", "-q")
+		a.refresh(ctx, log)
 	default:
 		return fmt.Errorf("unknown patch mode %q", mode)
 	}
 	if err := checkNames(ids); err != nil {
 		return err
 	}
-	return a.upgradeNamed(ctx, log, ids, true)
+	return a.upgradeNamed(ctx, log, ids, true, mode == proto.PatchSelected)
 }
 
 // upgradeNamed upgrades specific packages without ever removing others.
 // explicit is true when the administrator picked the packages (security or
 // selected mode): then held and phased packages are upgraded or reported as
 // failures. For packages kept back by "upgrade all" they are only noted.
+// byHand (selected mode) also reports packages that patch rules stand in the
+// way of as failures.
 //
 // Each package is simulated first; those whose upgrade would remove other
 // packages or cannot be resolved are left alone and reported in the error.
-func (a Apt) upgradeNamed(ctx context.Context, log io.Writer, names []string, explicit bool) error {
+func (a Apt) upgradeNamed(ctx context.Context, log io.Writer, names []string, explicit, byHand bool) error {
 	held := aptHolds(ctx)
 	var phased map[string]bool
 	if !explicit {
@@ -138,11 +150,18 @@ func (a Apt) upgradeNamed(ctx context.Context, log io.Writer, names []string, ex
 
 	if len(try) > 0 {
 		// Fast path: everything at once. Otherwise find the safe subset.
-		if reason := aptSimulate(ctx, try); reason != "" {
+		if reason := aptSimulate(ctx, a.pins, try); reason != "" {
 			fmt.Fprintf(log, "Checking %d package(s) individually: %s\n", len(try), reason)
 			var ok []string
 			for _, n := range try {
-				if r := aptSimulate(ctx, []string{n}); r != "" {
+				if r := aptSimulate(ctx, a.pins, []string{n}); r != "" {
+					if len(a.pins) > 0 && aptSimulate(ctx, nil, []string{n}) == "" {
+						r = "needs a package that a patch rule excludes or holds"
+						if !byHand {
+							fmt.Fprintf(log, "  Leaving out %s: it %s.\n", n, r)
+							continue
+						}
+					}
 					fmt.Fprintf(log, "  %s: %s\n", n, r)
 					problems = append(problems, n+": "+r)
 				} else {
@@ -155,7 +174,7 @@ func (a Apt) upgradeNamed(ctx context.Context, log io.Writer, names []string, ex
 	if len(try) > 0 {
 		// --no-remove makes apt abort rather than remove anything, as a
 		// guarantee on top of the simulation.
-		args := append(append([]string{"install", "--only-upgrade", "--no-remove"}, aptOpts...), try...)
+		args := append(append(append([]string{"install", "--only-upgrade", "--no-remove"}, aptOpts...), a.pins...), try...)
 		if err := run(ctx, log, aptEnv, "apt-get", args...); err != nil {
 			return err
 		}
@@ -210,8 +229,8 @@ func aptSection(out string, headers []string) []string {
 
 // aptSimulate dry-runs an upgrade of names and returns why it is unsafe, or
 // "" if apt would upgrade them without removing anything.
-func aptSimulate(ctx context.Context, names []string) string {
-	args := append([]string{"-s", "-q", "install", "--only-upgrade"}, names...)
+func aptSimulate(ctx context.Context, pins, names []string) string {
+	args := append(append([]string{"-s", "-q", "install", "--only-upgrade"}, pins...), names...)
 	out, code, err := combined(ctx, aptEnv, "apt-get", args...)
 	if err != nil {
 		return err.Error()
