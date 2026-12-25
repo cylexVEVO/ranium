@@ -23,6 +23,7 @@ Endpoint monitoring and patch management, in the spirit of Tanium: a central ser
   - Bulk updates can roll out **in waves** of N endpoints. The next wave starts only when every agent in the current one has checked back in reporting the new build.
   - An agent that isn't back on the new build within 5 minutes counts as a failure, and reaching the failure limit you set halts the rollout, leaving the remaining endpoints on their current agent.
   - Offline endpoints wait for a later wave rather than stalling the rollout.
+- **Server updates:** the console says when a new Ranium release is out and installs it from **Settings → Server updates**. If the new version doesn't start, the previous one is put back. See [Upgrading](#upgrading).
 - **Schedules:** patch deployments and agent updates can run automatically, or once at a later time. Nothing is scheduled until you add it.
   - Repeat weekly on the days you choose, or monthly on a weekday such as the second Tuesday, in your time zone. Create one on the Schedules page, or pick a start time in any deploy or agent update dialog.
   - Target the whole fleet, an OS or a tag. The matching endpoints, the updates they need and the agent build are worked out when the schedule runs.
@@ -64,7 +65,17 @@ The script downloads the latest GitHub release and checks it against `SHA256SUMS
 
 Settings are in `/etc/ranium/server.env`. On a first install the script prints the generated admin password.
 
-**Upgrading:** run the script again. It replaces the server and the agent binaries it distributes, and keeps your data and settings. Endpoints then show *Agent update*: select them, or use **Settings → Update agents…**, to roll the new agent out. Agents can also be updated by re-running their install command.
+### Upgrading
+
+Open **Settings → Server updates** and press *Update*, or run the install script again. Either way the server and the agent binaries it distributes are replaced, and your data and settings are kept. Endpoints then show *Agent update*: select them, or use **Settings → Update agents…**, to roll the new agent out. Agents can also be updated by re-running their install command.
+
+- Servers installed with v0.6.0 or earlier need the script run once more before they can be updated from the console.
+- The server checks GitHub for a new release at start and every 6 hours. Set `RANIUM_UPDATE_REPO=off` to turn that off. Pre-releases are not offered.
+- The server can't replace itself, because it runs as an unprivileged user. The script sets up a helper, `ranium-update`, that runs as root when an update is requested. It installs the latest release with that release's own installer, after checking it against `SHA256SUMS`.
+- If the new server isn't up within a minute, the helper restores the previous server and agent binaries. The database is not rolled back.
+- The log of the last console update is in `/var/lib/ranium-update/log`.
+
+### Installer options
 
 | Option | Effect |
 |---|---|
@@ -112,6 +123,7 @@ Or install manually: `ranium-agent install --server URL --enroll-token TOKEN`. O
 | `--public-url` | `RANIUM_PUBLIC_URL` | from request | URL put in install commands |
 | `--tls-cert` / `--tls-key` | `RANIUM_TLS_CERT` / `_KEY` | | serve HTTPS directly |
 | `--admin-password` | `RANIUM_ADMIN_PASSWORD` | | (re)set admin password at start |
+| `--update-repo` | `RANIUM_UPDATE_REPO` | `cylexVEVO/ranium` | GitHub repository checked for new releases, or `off` |
 | `--secure-cookies` | `RANIUM_SECURE_COOKIES=1` | | set behind a TLS proxy |
 | `--checkin-interval` | | `30s` | metrics interval pushed to agents |
 | `--metric-retention` | | `168h` | metric history kept |
@@ -141,6 +153,7 @@ Copy a webhook from the [brrr](https://brrr.now) app, paste it under **Settings 
 - **Use HTTPS in production.** Pass `--tls-cert/--tls-key` or put the server behind a TLS-terminating proxy and set `--public-url https://…` and `--secure-cookies`. Over plain HTTP, agent tokens and console sessions travel in the clear.
 - Agents enroll with a shared token (rotatable in Settings) and then get a per-endpoint credential. Only its SHA-256 hash is stored on the server.
 - The agent runs as root/SYSTEM but only executes a fixed set of job types: scan, patch, reboot and the built-in sensors. **There is no arbitrary command execution.** Package names from the server are validated before being passed to the package manager.
+- The console can start a server update but not choose what is installed: the root helper always takes the latest release from the repository `install.sh` was run for, and reads nothing the server wrote.
 - Notifications send hostnames, mount points and action names to brrr. The webhook secret is stored unencrypted in the server's database, and the console never shows it again after it is saved.
 - Console: bcrypt password, HttpOnly SameSite=Strict session cookie, a CSRF header on state-changing requests, login rate limiting, and a strict CSP.
 
@@ -163,4 +176,4 @@ The GitHub Actions workflow (`.github/workflows/build.yml`) runs on every push a
 - It runs the tests on Linux and Windows and shellchecks `install.sh`.
 - It builds every target and uploads the binaries as a workflow artifact.
 
-Pushing a tag such as `v0.1.0` also publishes a GitHub release with the binaries, `SHA256SUMS` and `install.sh`. Tags with a hyphen (`v0.2.0-rc1`) become pre-releases. The installer's default "latest" ignores pre-releases.
+Pushing a tag such as `v0.1.0` also publishes a GitHub release with the binaries, `install.sh` and `SHA256SUMS`. Tags with a hyphen (`v0.2.0-rc1`) become pre-releases. The installer's default "latest" ignores pre-releases.

@@ -58,7 +58,8 @@ func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 		TopMem         []ranked  `json:"top_mem"`
 		TopDisk        []ranked  `json:"top_disk"`
 		RecentActions  []*Action `json:"recent_actions"`
-	}{Total: len(eps)}
+		ServerUpdate   string    `json:"server_update,omitempty"` // newer release of the server
+	}{Total: len(eps), ServerUpdate: s.upd.available()}
 	plat, pms := map[string]int{}, map[string]int{}
 	var cpu, mem, disk []ranked
 	stale := time.Now().Add(-24 * time.Hour).Unix()

@@ -16,6 +16,7 @@ set -eu
 REPO="${RANIUM_REPO:-cylexVEVO/ranium}"
 VERSION="${RANIUM_VERSION:-latest}"
 BASE_URL="${RANIUM_BASE_URL:-}" # override the download location (mirrors, testing)
+MIRROR="$BASE_URL"
 LISTEN=""
 PUBLIC_URL=""
 ACTION=install
@@ -30,6 +31,9 @@ ENV_FILE="$CONF_DIR/server.env"
 DATA=/var/lib/ranium
 LOG_DIR=/var/log/ranium
 SVC=ranium-server
+UPDATER="$SHARE/update"
+UPDATE_DIR=/var/lib/ranium-update # written by the update helper only
+UPDATE_SVC=ranium-update
 USER_NAME=ranium
 
 usage() {
@@ -90,17 +94,20 @@ if [ "$ACTION" = uninstall ]; then
 	svc_stop
 	case "$INIT" in
 	systemd)
+		systemctl disable --now "$UPDATE_SVC.path" 2>/dev/null || true
 		systemctl disable "$SVC" 2>/dev/null || true
-		rm -f "/etc/systemd/system/$SVC.service"
+		rm -f "/etc/systemd/system/$SVC.service" "/etc/systemd/system/$UPDATE_SVC.path" "/etc/systemd/system/$UPDATE_SVC.service"
 		systemctl daemon-reload
 		;;
 	openrc)
+		rc-service "$UPDATE_SVC" stop 2>/dev/null || true
+		rc-update del "$UPDATE_SVC" default 2>/dev/null || true
 		rc-update del "$SVC" default 2>/dev/null || true
-		rm -f "/etc/init.d/$SVC"
+		rm -f "/etc/init.d/$SVC" "/etc/init.d/$UPDATE_SVC"
 		;;
 	esac
 	rm -f "$BIN"
-	rm -rf "$SHARE"
+	rm -rf "$SHARE" "$UPDATE_DIR"
 	if [ "$PURGE" = 1 ]; then
 		rm -rf "$DATA" "$CONF_DIR" "$LOG_DIR"
 		if id "$USER_NAME" >/dev/null 2>&1; then
@@ -160,6 +167,139 @@ done
 (cd "$TMP" && cat ./*.sum | sha256sum -c - >/dev/null) || die "checksum verification failed"
 say "checksums verified"
 
+# --- update helper -----------------------------------------------------------
+
+# The server runs unprivileged and can't replace itself. When someone starts an
+# update in the console it creates $DATA/update-request, and this helper, run as
+# root by a systemd path unit or an OpenRC service, installs the latest release.
+# $DATA belongs to the service user, so the helper never reads anything there.
+install_updater() {
+	mkdir -p "$UPDATE_DIR"
+	chmod 0755 "$UPDATE_DIR"
+	# Replaced by rename: the helper may be what is running this installer.
+	cat >"$UPDATER.new" <<EOF
+#!/bin/sh
+# Ranium server update helper, written by install.sh. Do not edit.
+set -u
+REPO='$REPO'
+MIRROR='$MIRROR'
+BIN='$BIN'
+AGENTS='$AGENTS'
+DATA='$DATA'
+DIR='$UPDATE_DIR'
+SVC='$SVC'
+INIT='$INIT'
+EOF
+	cat >>"$UPDATER.new" <<'EOF'
+
+REQUEST="$DATA/update-request"
+READY="$DATA/server-ready"
+WORK="$DIR/work"
+UNIT="/etc/systemd/system/$SVC.service"
+[ "$INIT" = openrc ] && UNIT="/etc/init.d/$SVC"
+
+if [ "${1:-}" = watch ]; then
+	while :; do
+		if [ -e "$REQUEST" ]; then /bin/sh "$0"; fi
+		sleep 2
+	done
+fi
+
+started=$(date +%s)
+status() { # state [message]
+	printf 'state=%s\nstarted=%s\nmessage=%s\n' "$1" "$started" "${2:-}" >"$DIR/status.new"
+	chmod 0644 "$DIR/status.new"
+	mv -f "$DIR/status.new" "$DIR/status"
+}
+fail() {
+	echo "$1"
+	rm -rf "$WORK"
+	status failed "$1"
+	exit 1
+}
+fetch() {
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsSL --retry 3 -o "$2" "$1"
+	else
+		wget -q -O "$2" "$1"
+	fi
+}
+svc() {
+	case "$INIT" in
+	systemd) systemctl "$1" "$SVC" ;;
+	openrc) rc-service "$SVC" "$1" ;;
+	esac
+}
+wait_ready() {
+	i=0
+	while [ ! -e "$READY" ]; do
+		[ $i -lt 60 ] || return 1
+		sleep 1
+		i=$((i + 1))
+	done
+}
+
+status running
+rm -f "$REQUEST"
+: >"$DIR/log"
+chmod 0644 "$DIR/log"
+exec >>"$DIR/log" 2>&1
+
+rm -rf "$WORK"
+mkdir -m 0700 "$WORK" || fail "Could not create $WORK."
+url="${MIRROR:-https://github.com/$REPO/releases/latest/download}"
+echo "downloading the installer from $url"
+{ fetch "$url/install.sh" "$WORK/install.sh" && fetch "$url/SHA256SUMS" "$WORK/SHA256SUMS"; } ||
+	fail "Could not download the release."
+(cd "$WORK" && grep ' install\.sh$' SHA256SUMS | sha256sum -c - >/dev/null) ||
+	fail "The installer's checksum does not match."
+
+{ mkdir "$WORK/agents" && cp -p "$BIN" "$WORK/server" && cp -p "$UNIT" "$WORK/unit"; } ||
+	fail "Could not back up the current version."
+for f in "$AGENTS"/ranium-agent-*; do
+	[ ! -f "$f" ] || cp -p "$f" "$WORK/agents/" || fail "Could not back up the current version."
+done
+
+rm -f "$READY"
+if RANIUM_REPO="$REPO" RANIUM_BASE_URL="$MIRROR" RANIUM_VERSION=latest sh "$WORK/install.sh"; then
+	if wait_ready; then
+		rm -rf "$WORK"
+		echo "the new version is running"
+		status succeeded
+		exit 0
+	fi
+	why="The new version did not start."
+else
+	why="The installer failed."
+	if cmp -s "$WORK/server" "$BIN" && svc status >/dev/null 2>&1; then
+		fail "$why The server was not changed."
+	fi
+fi
+
+echo "$why Restoring the previous version."
+svc stop
+{ cp -p "$WORK/server" "$BIN.new" && mv -f "$BIN.new" "$BIN" && cp -p "$WORK/unit" "$UNIT"; } || {
+	status failed "$why Restoring the previous version failed too; it is kept in $WORK."
+	exit 1
+}
+rm -f "$AGENTS"/ranium-agent-*
+cp -p "$WORK"/agents/* "$AGENTS/" 2>/dev/null
+if [ "$INIT" = systemd ]; then
+	systemctl daemon-reload
+	systemctl reset-failed "$SVC" 2>/dev/null
+fi
+rm -f "$READY"
+svc start
+wait_ready || {
+	status failed "$why The previous version was restored but did not start; see the service log."
+	exit 1
+}
+fail "$why The previous version was restored."
+EOF
+	chmod 0755 "$UPDATER.new"
+	mv -f "$UPDATER.new" "$UPDATER"
+}
+
 # --- install -----------------------------------------------------------------
 
 if ! id "$USER_NAME" >/dev/null 2>&1; then
@@ -177,10 +317,16 @@ fi
 
 UPGRADE=0
 [ -x "$BIN" ] && UPGRADE=1
-svc_stop
 
 mkdir -p "$(dirname "$BIN")" "$AGENTS" "$CONF_DIR" "$DATA" "$LOG_DIR"
-install -m 0755 "$TMP/ranium-server-linux-$ARCH" "$BIN.new" && mv -f "$BIN.new" "$BIN"
+# Make sure the new binary runs on this machine before stopping the old one.
+install -m 0755 "$TMP/ranium-server-linux-$ARCH" "$BIN.new"
+"$BIN.new" -h >/dev/null 2>&1 || {
+	rm -f "$BIN.new"
+	die "the new ranium-server does not run on this machine; nothing was changed"
+}
+svc_stop
+mv -f "$BIN.new" "$BIN"
 rm -f "$AGENTS"/ranium-agent-*
 for f in $FILES; do
 	case "$f" in ranium-agent-*) install -m 0644 "$TMP/$f" "$AGENTS/$f" ;; esac
@@ -199,7 +345,9 @@ RANIUM_PUBLIC_URL=$PUBLIC_URL
 # RANIUM_TLS_CERT=/etc/ranium/tls.crt
 # RANIUM_TLS_KEY=/etc/ranium/tls.key
 # RANIUM_SECURE_COOKIES=1
+# RANIUM_UPDATE_REPO=off
 EOF
+	[ "$REPO" = cylexVEVO/ranium ] || echo "RANIUM_UPDATE_REPO=$REPO" >>"$ENV_FILE"
 	umask 022
 	chown "root:$USER_NAME" "$ENV_FILE"
 	chmod 0640 "$ENV_FILE"
@@ -207,6 +355,8 @@ EOF
 elif [ -n "$LISTEN$PUBLIC_URL" ]; then
 	say "note: $ENV_FILE exists, so --listen/--public-url were not applied; edit it instead"
 fi
+
+[ "$INIT" = none ] || install_updater
 
 case "$INIT" in
 systemd)
@@ -221,6 +371,7 @@ Wants=network-online.target
 User=$USER_NAME
 Group=$USER_NAME
 EnvironmentFile=$ENV_FILE
+Environment=RANIUM_UPDATER_DIR=$UPDATE_DIR
 ExecStart=$BIN
 Restart=on-failure
 RestartSec=5
@@ -253,7 +404,27 @@ ReadWritePaths=$DATA
 [Install]
 WantedBy=multi-user.target
 EOF
+	cat >"/etc/systemd/system/$UPDATE_SVC.service" <<EOF
+[Unit]
+Description=Update the Ranium server to the latest release
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh $UPDATER
+TimeoutStartSec=30min
+EOF
+	cat >"/etc/systemd/system/$UPDATE_SVC.path" <<EOF
+[Unit]
+Description=Watch for Ranium server updates requested in the console
+
+[Path]
+PathExists=$DATA/update-request
+
+[Install]
+WantedBy=multi-user.target
+EOF
 	systemctl daemon-reload
+	systemctl enable --now "$UPDATE_SVC.path" >/dev/null 2>&1 || say "warning: could not start $UPDATE_SVC.path; console updates won't work"
 	systemctl enable "$SVC" >/dev/null 2>&1
 	systemctl restart "$SVC"
 	LOGS="journalctl -u $SVC"
@@ -269,6 +440,7 @@ command_user="$USER_NAME:$USER_NAME"
 output_log="$LOG_DIR/server.log"
 error_log="$LOG_DIR/server.log"
 respawn_delay=5
+export RANIUM_UPDATER_DIR="$UPDATE_DIR"
 
 depend() {
 	need net
@@ -282,7 +454,18 @@ start_pre() {
 	checkpath -f -o $USER_NAME:$USER_NAME -m 0640 "$LOG_DIR/server.log"
 }
 EOF
-	chmod 0755 "/etc/init.d/$SVC"
+	cat >"/etc/init.d/$UPDATE_SVC" <<EOF
+#!/sbin/openrc-run
+description="Installs Ranium server updates requested in the console"
+supervisor=supervise-daemon
+command="/bin/sh"
+command_args="$UPDATER watch"
+respawn_delay=5
+EOF
+	chmod 0755 "/etc/init.d/$SVC" "/etc/init.d/$UPDATE_SVC"
+	rc-update add "$UPDATE_SVC" default >/dev/null 2>&1
+	# Never restarted here: it may be what is running this installer.
+	rc-service "$UPDATE_SVC" status >/dev/null 2>&1 || rc-service "$UPDATE_SVC" start >/dev/null || say "warning: could not start $UPDATE_SVC; console updates won't work"
 	rc-update add "$SVC" default >/dev/null 2>&1
 	rc-service "$SVC" restart >/dev/null
 	LOGS="cat $LOG_DIR/server.log"
