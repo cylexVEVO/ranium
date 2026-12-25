@@ -162,6 +162,8 @@ code, .mono { font-family: var(--mono); font-size: 13px; }
 .btn-ghost { background: transparent; border-color: transparent; color: var(--text-2); }
 .btn-ghost.btn-danger { color: var(--critical-ink); }
 .btn-sm { height: 28px; padding: 0 10px; font-size: 13px; }
+.btn-link { padding: 0; border: 0; background: none; font: inherit; font-weight: 500; color: inherit; cursor: pointer; text-align: left; }
+.btn-link:hover { text-decoration: underline; }
 .btn-row { border-color: transparent; background: transparent; color: var(--accent); }
 td .btn-row { margin: -4px 0; }
 .btn-row:hover:not(:disabled) { background: var(--surface-3); }

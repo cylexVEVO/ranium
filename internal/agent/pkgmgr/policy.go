@@ -100,6 +100,17 @@ func InstallPatch(ctx context.Context, m Manager, p proto.PatchParams, log io.Wr
 	return nil
 }
 
+// SelectUpdates works out which of the available updates a patch job installs,
+// and what its patch rules leave out, for devices that aren't updated through a
+// package manager on this machine.
+func SelectUpdates(p proto.PatchParams, fresh []proto.Update) (ids, left []string, err error) {
+	if p.Policy == nil {
+		p.Policy = &proto.PatchPolicy{Mode: p.Mode}
+	}
+	_, ids, left, err = applyRules(p, fresh)
+	return ids, left, err
+}
+
 // applyRules sorts the available updates into what to install and what is
 // blocked. left says which of the wanted updates were left out and why.
 func applyRules(p proto.PatchParams, fresh []proto.Update) (b blocked, ids, left []string, err error) {

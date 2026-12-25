@@ -341,6 +341,9 @@ type alertState struct {
 	Load     bool     `json:"load,omitempty"` // usage was judged before; the first time is the baseline
 	CPU      bool     `json:"cpu,omitempty"`  // usage already reported as high
 	Memory   bool     `json:"memory,omitempty"`
+	// Devices only: when the relay was last not reporting. Nothing is known
+	// about the device from before that.
+	Blind int64 `json:"blind,omitempty"`
 }
 
 // notice is one endpoint's part of a message.
@@ -360,6 +363,13 @@ func (n *notifier) checkEndpoints(c notifySettings, at time.Time, offlineAfter t
 		return err
 	}
 	quiet := at.Before(n.quietUntil)
+	byID, behind := map[string]*Endpoint{}, map[string]int{}
+	for _, e := range eps {
+		byID[e.ID] = e
+		if e.RelayID != "" {
+			behind[e.RelayID]++
+		}
+	}
 	var offline, back, security, disks, cpu, memory []notice
 	for _, e := range eps {
 		raw := states[e.ID]
@@ -372,11 +382,21 @@ func (n *notifier) checkEndpoints(c notifySettings, at time.Time, offlineAfter t
 			_ = json.Unmarshal([]byte(raw), &old)
 		}
 		host := orDefault(e.Hostname, e.ID)
-		cur := alertState{Offline: old.Offline, Silent: old.Silent, Disks: old.Disks, Security: e.SecurityCount, Load: old.Load, CPU: old.CPU, Memory: old.Memory}
+		cur := alertState{Offline: old.Offline, Silent: old.Silent, Disks: old.Disks, Security: e.SecurityCount, Load: old.Load, CPU: old.CPU, Memory: old.Memory, Blind: old.Blind}
+		relay := byID[e.RelayID]
+		if relay != nil && !relay.Online {
+			cur.Blind = at.Unix()
+		}
 
 		switch {
 		case e.Online:
 			cur.Offline = false
+		case relay != nil:
+			// A device is offline once its relay has gone without an answer from
+			// it for long enough. When the relay itself is gone, only that is news.
+			if !quiet && relay.LastSeen-max(e.LastSeen, cur.Blind) >= int64(offlineAfter.Seconds()) {
+				cur.Offline = true
+			}
 		case !quiet && e.LastSeen <= at.Add(-offlineAfter).Unix():
 			cur.Offline = true
 		}
@@ -414,7 +434,11 @@ func (n *notifier) checkEndpoints(c notifySettings, at time.Time, offlineAfter t
 		}
 		if known {
 			if cur.Offline && !old.Offline && !cur.Silent {
-				offline = append(offline, notice{e.ID, host, host})
+				text := host
+				if d := behind[e.ID]; d > 0 {
+					text += fmt.Sprintf(" (and the monitoring of %d device(s) through it)", d)
+				}
+				offline = append(offline, notice{e.ID, host, text})
 			}
 			if old.Offline && !cur.Offline && !old.Silent && e.NotifyOffline {
 				back = append(back, notice{e.ID, host, host})
@@ -599,7 +623,7 @@ type averageLoad struct {
 
 // averageLoads returns each endpoint's usage over the loadWindow before at.
 func (s *Store) averageLoads(at time.Time) (map[string]averageLoad, error) {
-	rows, err := s.db.Query(`SELECT endpoint_id, avg(cpu), avg(mem), min(ts), count(*) FROM metrics WHERE ts>=? AND ts<=? GROUP BY endpoint_id`,
+	rows, err := s.db.Query(`SELECT endpoint_id, coalesce(avg(nullif(cpu,-1)),0), coalesce(avg(nullif(mem,-1)),0), min(ts), count(*) FROM metrics WHERE ts>=? AND ts<=? GROUP BY endpoint_id`,
 		at.Add(-loadWindow).Unix(), at.Unix())
 	if err != nil {
 		return nil, err

@@ -280,6 +280,7 @@ func (s *Server) listHardening(w http.ResponseWriter, r *http.Request) {
 		return cmp.Or(cmp.Compare(slices.Index(checkSeverities, a.Severity), slices.Index(checkSeverities, b.Severity)),
 			cmp.Compare(b.Counts[proto.CheckFail], a.Counts[proto.CheckFail]))
 	})
+	eps = slices.DeleteFunc(eps, (*Endpoint).isDevice)
 	outdated := 0
 	for _, e := range eps {
 		if e.Info.Hardening == 0 {

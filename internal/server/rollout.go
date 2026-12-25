@@ -69,7 +69,7 @@ func (s *Server) advanceRollouts() error {
 			return fmt.Errorf("action %d: %w", id, err)
 		}
 		for _, ep := range woken {
-			s.hub.notify(ep)
+			s.wake(ep)
 		}
 	}
 	return nil

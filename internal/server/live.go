@@ -97,6 +97,10 @@ func (s *Server) startProcesses(w http.ResponseWriter, r *http.Request) {
 		serverError(w, err)
 		return
 	}
+	if e.isDevice() {
+		httpError(w, http.StatusBadRequest, "processes can't be listed on this kind of device")
+		return
+	}
 	if !e.Online {
 		httpError(w, http.StatusConflict, "endpoint is offline")
 		return

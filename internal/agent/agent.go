@@ -24,6 +24,9 @@ import (
 
 var errUnauthorized = errors.New("unauthorized")
 
+// errNoDevice means that the server doesn't know the device a request is about.
+var errNoDevice = errors.New("the server has no such device")
+
 type Agent struct {
 	cfg   *Config
 	http  *http.Client
@@ -43,6 +46,9 @@ type Agent struct {
 
 	software softwareState
 	hardenMu sync.Mutex // one run of the configuration checks at a time
+
+	relay    relay
+	deviceMu sync.RWMutex // read-locked by jobs on devices, which a restart would cut off
 }
 
 func New(cfg *Config) *Agent {
@@ -51,11 +57,16 @@ func New(cfg *Config) *Agent {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
 	pm := pkgmgr.Detect()
+	if cfg.RelayPrivate == "" {
+		if err := cfg.newRelayKey(); err != nil {
+			log.Printf("relay key: %v", err)
+		}
+	}
 	return &Agent{
 		cfg:      cfg,
 		http:     &http.Client{Transport: tr, Timeout: 60 * time.Second},
 		pm:       pm,
-		col:      &collector{pkgName: pm.Name()},
+		col:      &collector{pkgName: pm.Name(), relayKey: cfg.RelayPublic},
 		interval: 30 * time.Second,
 	}
 }
@@ -152,7 +163,11 @@ func (a *Agent) checkinLoop(ctx context.Context) error {
 func (a *Agent) pollLoop(ctx context.Context) error {
 	for ctx.Err() == nil {
 		var resp proto.PollResponse
-		err := a.doTimeout(ctx, 45*time.Second, "GET", "/api/agent/poll?wait=25", nil, &resp)
+		path := "/api/agent/poll?wait=25&relay=0"
+		if a.relay.running() {
+			path = "/api/agent/poll?wait=25&relay=1"
+		}
+		err := a.doTimeout(ctx, 45*time.Second, "GET", path, nil, &resp)
 		if errors.Is(err, errUnauthorized) {
 			return err
 		}
@@ -168,6 +183,9 @@ func (a *Agent) pollLoop(ctx context.Context) error {
 		}
 		if resp.LiveProcesses {
 			a.startLive(ctx)
+		}
+		if resp.Relay {
+			a.startRelay(ctx)
 		}
 	}
 	return ctx.Err()
@@ -236,6 +254,18 @@ func (l *jobLog) Write(p []byte) (int, error) {
 func (l *jobLog) String() string { l.mu.Lock(); defer l.mu.Unlock(); return l.buf.String() }
 
 func (a *Agent) runJob(ctx context.Context, j proto.Job) {
+	var after func()
+	a.runJobWith(ctx, j, func(ctx context.Context, out io.Writer) (result json.RawMessage, err error) {
+		result, after, err = a.execJob(ctx, j, out)
+		return result, err
+	})
+	if after != nil {
+		after()
+	}
+}
+
+// runJobWith runs a job with exec and reports its output and result.
+func (a *Agent) runJobWith(ctx context.Context, j proto.Job, exec func(context.Context, io.Writer) (json.RawMessage, error)) {
 	out := &jobLog{}
 	done := make(chan struct{})
 	go func() { // stream progress every 3s
@@ -255,7 +285,7 @@ func (a *Agent) runJob(ctx context.Context, j proto.Job) {
 		}
 	}()
 
-	result, after, err := a.execJob(ctx, j, out)
+	result, err := exec(ctx, out)
 	close(done)
 
 	res := proto.JobResult{Status: proto.StatusSucceeded, Result: result}
@@ -272,9 +302,6 @@ func (a *Agent) runJob(ctx context.Context, j proto.Job) {
 		if !sleep(ctx, time.Duration(i+1)*5*time.Second) {
 			break
 		}
-	}
-	if after != nil {
-		after()
 	}
 }
 
@@ -314,7 +341,7 @@ func (a *Agent) execJob(ctx context.Context, j proto.Job, out io.Writer) (result
 		}
 		res, _ := json.Marshal(proto.PatchResult{Reboot: reboot})
 		if reboot {
-			return res, rebootNow, nil
+			return res, a.rebootNow, nil
 		}
 		return res, nil, nil
 
@@ -323,7 +350,7 @@ func (a *Agent) execJob(ctx context.Context, j proto.Job, out io.Writer) (result
 
 	case proto.JobReboot:
 		fmt.Fprintln(out, "Rebooting in 10 seconds.")
-		return nil, rebootNow, nil
+		return nil, a.rebootNow, nil
 
 	case proto.JobUpdateAgent:
 		var p proto.UpdateAgentParams
@@ -345,7 +372,11 @@ func (a *Agent) execJob(ctx context.Context, j proto.Job, out io.Writer) (result
 			return nil, nil, nil
 		}
 		fmt.Fprintln(out, "Restarting the agent.")
-		return nil, a.restartSelf, nil
+		return nil, func() {
+			a.deviceMu.Lock() // released by the restart
+			a.restartSelf()
+			a.deviceMu.Unlock()
+		}, nil
 
 	case proto.JobSensor:
 		var p proto.SensorParams
@@ -362,8 +393,10 @@ func (a *Agent) execJob(ctx context.Context, j proto.Job, out io.Writer) (result
 	return nil, nil, fmt.Errorf("unsupported job type %q", j.Type)
 }
 
-func rebootNow() {
+func (a *Agent) rebootNow() {
 	time.Sleep(10 * time.Second)
+	a.deviceMu.Lock()
+	defer a.deviceMu.Unlock()
 	log.Printf("rebooting as requested by server")
 	if runtime.GOOS == "windows" {
 		_ = exec.Command("shutdown.exe", "/r", "/t", "0", "/c", "Ranium: reboot requested by administrator").Run()
@@ -405,6 +438,10 @@ func (a *Agent) doTimeout(ctx context.Context, timeout time.Duration, method, pa
 	if a.cfg.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+a.cfg.Token)
 	}
+	device, _ := ctx.Value(deviceKey{}).(string)
+	if device != "" {
+		req.Header.Set(proto.DeviceHeader, device)
+	}
 	client := a.http
 	if timeout > 0 {
 		c := *a.http
@@ -418,6 +455,9 @@ func (a *Agent) doTimeout(ctx context.Context, timeout time.Duration, method, pa
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized && a.cfg.Token != "" {
 		return errUnauthorized
+	}
+	if resp.StatusCode == http.StatusGone && device != "" {
+		return errNoDevice
 	}
 	if resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))

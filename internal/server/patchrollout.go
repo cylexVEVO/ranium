@@ -237,6 +237,10 @@ func (c *patchCheck) backText(j *rolloutJob) string {
 
 // rebootExpected reports whether the agent rebooted the endpoint after the job.
 func (c *patchCheck) rebootExpected(j *rolloutJob) (bool, error) {
+	var done proto.PatchResult
+	if j.result != "" && json.Unmarshal([]byte(j.result), &done) == nil && done.Rebooted {
+		return false, nil // it restarted during the job
+	}
 	if c.policy != proto.RebootIfRequired {
 		return c.policy == proto.RebootAlways, nil
 	}
@@ -281,6 +285,13 @@ func (j *rolloutJob) rebooted() bool {
 func (c *patchCheck) checkServices(j *rolloutJob) (verdict, error) {
 	h := &j.health
 	if h.CheckID == 0 {
+		var device bool
+		if err := c.tx.QueryRow(`SELECT connection_id<>'' FROM endpoints WHERE id=?`, j.endpoint).Scan(&device); err != nil {
+			return verifyWaiting, err
+		}
+		if device {
+			return c.settle(j, true, c.backText(j)+"; it has no services to check")
+		}
 		res, err := c.tx.Exec(`INSERT INTO actions(kind,name,target,created_by,created_at,expires_at,parent_id) VALUES('sensor',?,?,'health check',?,?,?)`,
 			fmt.Sprintf("Health check for action %d", c.a.ID), j.hostname, c.t, c.t+86400, c.a.ID)
 		if err != nil {
