@@ -38,6 +38,7 @@ type Server struct {
 	hub   *hub
 	live  *liveHub
 	bins  binaryCache
+	polMu sync.Mutex // see policy.go
 	mux   *http.ServeMux
 	fail  failLimiter
 	notif *notifier
@@ -108,6 +109,7 @@ func (s *Server) RunHousekeeping(ctx context.Context) {
 	go s.notif.run(ctx)
 	go s.runSchedules(ctx)
 	go s.upd.run(ctx)
+	go s.maintainSeen(ctx)
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
 	for {
@@ -154,6 +156,13 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/endpoints/{id}/processes", s.ui(s.startProcesses))
 	m.HandleFunc("DELETE /api/endpoints/{id}/processes", s.ui(s.stopProcesses))
 	m.HandleFunc("GET /api/patches", s.ui(s.patches))
+	m.HandleFunc("GET /api/patch-rules", s.ui(s.listRules))
+	m.HandleFunc("POST /api/patch-rules", s.ui(s.saveRule))
+	m.HandleFunc("PUT /api/patch-rules/{id}", s.ui(s.saveRule))
+	m.HandleFunc("DELETE /api/patch-rules/{id}", s.ui(s.deleteRule))
+	m.HandleFunc("POST /api/patch-approvals", s.ui(s.approveUpdate))
+	m.HandleFunc("POST /api/patch-approvals/revoke", s.ui(s.revokeApproval))
+	m.HandleFunc("POST /api/patches/preview", s.ui(s.previewPatch))
 	m.HandleFunc("GET /api/sensors", s.ui(s.sensors))
 	m.HandleFunc("GET /api/actions", s.ui(s.listActions))
 	m.HandleFunc("POST /api/actions", s.ui(s.createAction))

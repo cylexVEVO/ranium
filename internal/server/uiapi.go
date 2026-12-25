@@ -200,6 +200,12 @@ func (s *Server) getEndpoint(w http.ResponseWriter, r *http.Request) {
 		e.Updates = []proto.Update{}
 	}
 	s.markAgentUpdates(e)
+	pol, err := s.st.loadPolicy()
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	e.UpdatePolicy = pol.decisions(e)
 	writeJSON(w, e)
 }
 
@@ -271,6 +277,8 @@ type epRef struct {
 	Hostname   string `json:"hostname"`
 	Current    string `json:"current_version,omitempty"`
 	NewVersion string `json:"new_version,omitempty"`
+
+	Policy *Decision `json:"policy,omitempty"` // what patch rules say about this update here
 }
 
 type patchGroup struct {
@@ -293,8 +301,14 @@ func (s *Server) patches(w http.ResponseWriter, r *http.Request) {
 		serverError(w, err)
 		return
 	}
+	pol, err := s.st.loadPolicy()
+	if err != nil {
+		serverError(w, err)
+		return
+	}
 	groups := map[string]*patchGroup{}
 	for _, e := range eps {
+		decided := pol.decisions(e)
 		for _, u := range e.Updates {
 			key := e.Info.PkgManager + ":" + u.ID
 			g := groups[key]
@@ -306,7 +320,7 @@ func (s *Server) patches(w http.ResponseWriter, r *http.Request) {
 			if sevRank[u.Severity] > sevRank[g.Severity] {
 				g.Severity = u.Severity
 			}
-			g.Endpoints = append(g.Endpoints, epRef{e.ID, e.Hostname, u.CurrentVersion, u.NewVersion})
+			g.Endpoints = append(g.Endpoints, epRef{e.ID, e.Hostname, u.CurrentVersion, u.NewVersion, decided[u.ID]})
 		}
 	}
 	out := make([]*patchGroup, 0, len(groups))
@@ -405,6 +419,8 @@ type createActionReq struct {
 	expiresAt  int64 // absolute expiry
 	onlineOnly bool  // leave out offline endpoints, also from EndpointIDs
 	skipBusy   bool  // leave out endpoints still working on an earlier action of this kind
+
+	preview bool // work out the action without starting it
 }
 
 func (s *Server) createAction(w http.ResponseWriter, r *http.Request) {
@@ -464,6 +480,11 @@ func (s *Server) startAction(req createActionReq, user string) (*Action, int, er
 	if err != nil {
 		return nil, 0, err
 	}
+	if req.Kind == proto.JobPatch {
+		// Keep rules from changing between judging the updates and queuing the jobs.
+		s.polMu.Lock()
+		defer s.polMu.Unlock()
+	}
 	var targets []*Endpoint
 	target := req.Filter.describe()
 	if len(req.EndpointIDs) > 0 {
@@ -515,6 +536,7 @@ func (s *Server) startAction(req createActionReq, user string) (*Action, int, er
 	var params any
 	skipped := 0
 	label := ""
+	var leftOut *LeftOut
 
 	switch req.Kind {
 	case proto.JobScan:
@@ -600,6 +622,9 @@ func (s *Server) startAction(req createActionReq, user string) (*Action, int, er
 			label += " (reboot: " + strings.ReplaceAll(p.Reboot, "_", " ") + ")"
 		}
 		params = p
+		if jobs, leftOut, err = s.applyPolicy(targets, jobs); err != nil {
+			return nil, 0, err
+		}
 	case proto.JobUpdateAgent:
 		label = "Update agent"
 		bins := s.agentBinaries()
@@ -650,6 +675,9 @@ func (s *Server) startAction(req createActionReq, user string) (*Action, int, er
 		} else if skipped > 0 {
 			msg = fmt.Sprintf("none of the %d targeted endpoint(s) need these updates", skipped)
 		}
+		if leftOut != nil {
+			msg = "patch rules leave nothing to install: " + leftOut.String()
+		}
 		if busy > 0 {
 			msg += fmt.Sprintf("; %d endpoint(s) still have an earlier one in progress", busy)
 			if len(targets) == 0 {
@@ -667,7 +695,15 @@ func (s *Server) startAction(req createActionReq, user string) (*Action, int, er
 	if req.expiresAt > 0 {
 		a.ExpiresAt = req.expiresAt
 	}
+	a.LeftOut = leftOut
+	if req.preview {
+		a.Total = len(jobs)
+		return a, skipped + busy, nil
+	}
 	if err := s.st.CreateAction(a, jobs); err != nil {
+		return nil, 0, err
+	}
+	if err := s.st.saveLeftOut(a.ID, leftOut); err != nil {
 		return nil, 0, err
 	}
 	for _, j := range jobs {
@@ -725,6 +761,10 @@ func (s *Server) getAction(w http.ResponseWriter, r *http.Request) {
 	for _, j := range jobs {
 		a.Counts[j.Status]++
 		a.Total++
+	}
+	if a.LeftOut, err = s.st.leftOut(id); err != nil {
+		serverError(w, err)
+		return
 	}
 	writeJSON(w, map[string]any{"action": a, "jobs": jobs})
 }

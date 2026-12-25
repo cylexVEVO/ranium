@@ -79,6 +79,27 @@ CREATE TABLE IF NOT EXISTS schedules (
   created_by TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL
 );
+-- Patch rules (policy.go). update_seen is when a version was first reported.
+CREATE TABLE IF NOT EXISTS patch_rules (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  spec TEXT NOT NULL,
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS update_seen (
+  pkg_manager TEXT NOT NULL, update_id TEXT NOT NULL, version TEXT NOT NULL,
+  first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL,
+  PRIMARY KEY (pkg_manager, update_id, version)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS patch_approvals (
+  pkg_manager TEXT NOT NULL, update_id TEXT NOT NULL, version TEXT NOT NULL,
+  created_by TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+  PRIMARY KEY (pkg_manager, update_id, version)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS action_left_out (
+  action_id INTEGER PRIMARY KEY REFERENCES actions(id) ON DELETE CASCADE,
+  data TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, expires_at INTEGER NOT NULL);
 `
 
@@ -109,7 +130,11 @@ func OpenStore(path string) (*Store, error) {
 			return nil, fmt.Errorf("migrate: %w", err)
 		}
 	}
-	return &Store{db: db}, nil
+	st := &Store{db: db}
+	if err := st.refreshSeen(); err != nil {
+		return nil, fmt.Errorf("record known updates: %w", err)
+	}
+	return st, nil
 }
 
 // addColumn adds a column to an existing table if it is missing (databases
@@ -246,6 +271,9 @@ func (s *Store) SaveInventory(id string, r proto.InventoryReport) error {
 			r.Error, r.RebootRequired, r.ScannedAt, now(), id)
 		return err
 	}
+	if err := s.recordSeen(id, r.Updates); err != nil {
+		return err
+	}
 	_, err := s.db.Exec(`UPDATE endpoints SET updates=?, update_count=?, security_count=?, reboot_required=?, scanned_at=?, scan_error=?, last_seen=? WHERE id=?`,
 		mustJSON(r.Updates), len(r.Updates), sec, r.RebootRequired, r.ScannedAt, r.Error, now(), id)
 	return err
@@ -267,6 +295,8 @@ type Endpoint struct {
 	LastSeen       int64            `json:"last_seen"`
 	Online         bool             `json:"online"`
 	AgentUpdate    bool             `json:"agent_update_available"` // set by the server, not stored
+	// What patch rules say about Updates, by ID. Set by the server, not stored.
+	UpdatePolicy map[string]*Decision `json:"update_policy,omitempty"`
 }
 
 const endpointCols = `id, hostname, info, metrics, tags, update_count, security_count, reboot_required, scanned_at, scan_error, first_seen, last_seen`
@@ -402,6 +432,7 @@ type Action struct {
 	Note      string          `json:"note,omitempty"` // e.g. why a rollout halted
 	Counts    map[string]int  `json:"counts"`
 	Total     int             `json:"total"`
+	LeftOut   *LeftOut        `json:"left_out,omitempty"` // what patch rules kept out; not in lists
 }
 
 type JobSpec struct {
