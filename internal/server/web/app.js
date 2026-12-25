@@ -268,7 +268,7 @@ async function createAction(req, { quiet = false } = {}) {
     const r = await post('/api/actions', req);
     if (!quiet) {
       const why = req.kind === 'update_agent' ? 'already up to date' : 'nothing to install';
-      const extra = r.skipped ? ` (${r.skipped} endpoint(s) skipped: ${why})` : '';
+      const extra = (r.skipped ? ` (${r.skipped} endpoint(s) skipped: ${why})` : '') + leftOutText(r.action.left_out);
       if (r.action.not_before > Date.now() / 1000) toast(`Action #${r.action.id} scheduled for ${fmtTime(r.action.not_before)} on ${r.action.total} endpoint(s)${extra}`, 'ok');
       else trackAction(r.action, extra);
     }
@@ -383,7 +383,7 @@ function scheduleModal({ schedule: s, endpoints, onDone }) {
       </div>
       ${whenHTML({ value: s || {} })}
       <label>Name (optional)<input name="name" maxlength="200" value="${esc(s?.name || '')}" placeholder="e.g. Weekly security updates"></label>
-      <p class="muted" style="margin:0">Endpoints and the updates they need are worked out when the schedule runs, so machines added later are included if they match the target. Before installing updates, online endpoints are scanned for new ones.</p>
+      <p class="muted" style="margin:0">Endpoints and the updates they need are worked out when the schedule runs, so machines added later are included if they match the target. Before installing updates, online endpoints are scanned for new ones. <a href="#/patches">Patch rules</a> are applied when the schedule runs.</p>
       <div class="form-error"></div>`,
     foot: `<button class="btn" data-close type="button">Cancel</button><button class="btn btn-primary" data-go type="button">${s ? 'Save' : 'Create schedule'}</button>`,
     onMount: (el, close) => {
@@ -467,7 +467,7 @@ function viewSchedules(el) {
     if (b.dataset.run) {
       const s = find(b.dataset.run);
       if (!(await confirmModal('Run now', `Start “${esc(s.name)}” now on ${esc(scheduleTarget(s, endpoints))}? ${esc(scheduleWhat(s))}. ${s.kind === 'patch' ? "This goes by each endpoint's latest scan. " : ''}Its next scheduled run stays as it is.`, 'Run now'))) return;
-      try { trackAction((await post(`/api/schedules/${s.id}/run`)).action); } catch (err) { toast(err.message, 'error'); }
+      try { const { action: a } = await post(`/api/schedules/${s.id}/run`); trackAction(a, leftOutText(a.left_out)); } catch (err) { toast(err.message, 'error'); }
       refresh();
     }
     if (b.dataset.del) {
@@ -478,6 +478,82 @@ function viewSchedules(el) {
     }
   });
   return poller(load, 10000);
+}
+
+// ---------------------------------------------------------------- patch rules
+// A decision is what the rules say about one update on one endpoint.
+const decisionText = (d) => ({
+  excluded: `Excluded by the rule “${d.rule}”`,
+  held: `Held until ${fmtTime(d.until)} by the rule “${d.rule}”`,
+  approved: `Approved, although the rule “${d.rule}” holds it until ${fmtTime(d.until)}`,
+}[d.kind] + (d.note ? `. Note: ${d.note}` : ''));
+const decisionBadge = (d, n = '') => (d ? `<span class="badge ${d.kind === 'approved' ? 'info' : 'warning'}" title="${esc(decisionText(d))}">${icon({ excluded: 'skip', held: 'wait', approved: 'check' }[d.kind])}${titleCase(d.kind)}${n}</span>` : '');
+const blocked = (d) => !!d && d.kind !== 'approved';
+
+const leftOutCount = (l) => (l ? new Set(l.updates.map((u) => u.id)).size : 0);
+function leftOutText(l) {
+  if (!l) return '';
+  const n = leftOutCount(l), old = l.old_agents.length;
+  return ` (left out by patch rules: ${[n && plural(n, 'update'), old && `${plural(old, 'endpoint')} with an old agent`].filter(Boolean).join(' and ')})`;
+}
+const oldAgentsHTML = (refs) => `<strong>${plural(refs.length, 'endpoint')}</strong> left out because the agent is too old to enforce patch rules: ${refs.slice(0, 10).map((e) => `<a href="#/endpoints/${esc(e.id)}">${esc(e.hostname)}</a>`).join(', ')}${refs.length > 10 ? ` and ${refs.length - 10} more` : ''}. Update the agent, then deploy again.`;
+function leftOutHTML(l, max = 200) {
+  return `${l.old_agents.length ? `<div class="callout" style="margin-bottom:12px"><span>${oldAgentsHTML(l.old_agents)}</span></div>` : ''}
+    ${l.updates.length ? `<div class="table-wrap"><table><thead><tr><th>Update</th><th>Why</th><th class="right">Endpoints</th></tr></thead><tbody>${l.updates.slice(0, max).map((u) => `<tr>
+      <td><strong>${esc(u.name)}</strong>${u.version ? ` <span class="mono faint">${esc(u.version)}</span>` : ''}</td><td>${decisionBadge(u)}<div class="faint small">${esc(decisionText(u))}</div></td>
+      <td class="right num" title="${esc(u.endpoints.slice(0, 30).map((e) => e.hostname).join(', '))}">${u.endpoints.length}</td></tr>`).join('')}
+      ${l.updates.length > max ? `<tr><td colspan="3" class="faint">and ${l.updates.length - max} more</td></tr>` : ''}</tbody></table></div>` : ''}`;
+}
+
+function ruleModal({ rule, endpoints, onDone }) {
+  const scopes = [['', 'All endpoints'], ['os:linux', 'Linux endpoints'], ['os:windows', 'Windows endpoints'],
+    ...[...new Set([...endpoints.flatMap((e) => e.tags), ...(rule?.tag ? [rule.tag] : [])])].sort().map((t) => [`tag:${t}`, `Tagged ${t}`])];
+  const scope = rule?.tag ? `tag:${rule.tag}` : rule?.os ? `os:${rule.os}` : '';
+  modal({
+    title: rule ? 'Edit patch rule' : 'New patch rule',
+    body: `
+      <div class="radio-cards">
+        <label class="radio-card"><input type="radio" name="kind" value="exclude" ${rule?.kind === 'hold' ? '' : 'checked'}><div>Never install<small>Matching updates are left out of every deployment and schedule until you remove the rule.</small></div></label>
+        <label class="radio-card"><input type="radio" name="kind" value="hold" ${rule?.kind === 'hold' ? 'checked' : ''}><div>Wait before installing<small>Matching updates are left out until Ranium has known that version for some days. You can approve a version earlier.</small></div></label>
+      </div>
+      <div class="grid g2">
+        <label>Package or KB<input name="pattern" maxlength="100" value="${esc(rule?.pattern || '')}" placeholder="e.g. postgresql* or KB5037771"><span class="faint" style="font-weight:400">* stands for any text; * alone means every update</span></label>
+        <label>Applies to<select name="scope">${optionsHTML(scopes, scope)}</select></label>
+      </div>
+      <div class="grid g2" data-hold>
+        <label>Days to wait<input type="number" name="days" min="1" max="365" value="${rule?.days || 7}"><span class="faint" style="font-weight:400">A newer version starts over</span></label>
+        <label class="inline"><input type="checkbox" name="exempt" ${!rule || rule.security_exempt ? 'checked' : ''}> Install security updates without waiting</label>
+      </div>
+      <label>Note (optional)<input name="note" maxlength="500" value="${esc(rule?.note || '')}" placeholder="e.g. Upgraded by the database team"></label>
+      <div class="form-error"></div>`,
+    foot: `<button class="btn" data-close type="button">Cancel</button><button class="btn btn-primary" data-go type="button">${rule ? 'Save' : 'Create rule'}</button>`,
+    onMount: (el, close) => {
+      const f = (n) => $(`[name=${n}]`, el);
+      const kind = () => $('[name=kind]:checked', el).value;
+      const sync = () => { $('[data-hold]', el).hidden = kind() !== 'hold'; };
+      el.addEventListener('change', sync);
+      sync();
+      $('[data-go]', el).addEventListener('click', async () => {
+        const [by, value] = f('scope').value.split(/:(.*)/s);
+        const body = { kind: kind(), pattern: f('pattern').value, days: +f('days').value || 0, security_exempt: f('exempt').checked, note: f('note').value, ...(by ? { [by]: value } : {}) };
+        try {
+          await (rule ? api('PUT', `/api/patch-rules/${rule.id}`, body) : post('/api/patch-rules', body));
+          close(); toast('Rule saved', 'ok'); onDone();
+        } catch (e) { $('.form-error', el).textContent = e.message; }
+      });
+    },
+  });
+}
+
+// Approves versions of a held update, or takes the approval back.
+async function setApproval(manager, id, name, versions, approve) {
+  const v = versions.filter(Boolean).map(esc).join(', ');
+  if (approve && !(await confirmModal('Approve update', `Allow <strong>${esc(name)}</strong>${v ? ` ${v}` : ''} to be installed before its hold ends? This applies to every endpoint. A newer version will be held again.`, 'Approve'))) return false;
+  try {
+    await post(`/api/patch-approvals${approve ? '' : '/revoke'}`, { pkg_manager: manager, id, versions });
+    toast(approve ? `${name} approved` : `Approval of ${name} withdrawn`, 'ok');
+    return true;
+  } catch (e) { toast(e.message, 'error'); return false; }
 }
 
 function patchModal({ target, endpointIds, filter, packages, count }) {
@@ -491,6 +567,7 @@ function patchModal({ target, endpointIds, filter, packages, count }) {
         <label class="radio-card"><input type="radio" name="mode" value="security" checked><div>Security updates only<small>Packages flagged by the vendor as security fixes (apt -security pocket, dnf advisories, Windows security/critical). Not available on Alpine.</small></div></label>
         <label class="radio-card"><input type="radio" name="mode" value="all"><div>All available updates<small>Upgrades every package that has a newer version / every applicable Windows update.</small></div></label>
       </div></div>`}
+      <div id="pm-rules" aria-live="polite" hidden></div>
       <label>Reboot<select name="reboot">${optionsHTML(REBOOTS, 'if_required')}</select></label>
       ${whenHTML({ now: true, repeat: !selected })}
       <label>Action name (optional)<input name="name" placeholder="e.g. December security rollup"></label>
@@ -498,13 +575,23 @@ function patchModal({ target, endpointIds, filter, packages, count }) {
     foot: '<button class="btn" data-close type="button">Cancel</button><button class="btn btn-primary" data-go type="button">Deploy</button>',
     onMount: (el, close) => {
       const readWhen = initWhen(el, (v) => { $('[data-go]', el).textContent = v === 'now' ? 'Deploy' : 'Schedule'; });
-      $('[data-go]', el).addEventListener('click', async () => {
-        const mode = selected ? 'selected' : $('input[name=mode]:checked', el).value;
-        await startOrSchedule(el, close, readWhen(), {
-          kind: 'patch', name: $('input[name=name]', el).value, endpoint_ids: endpointIds, filter,
-          params: { mode, reboot: $('select[name=reboot]', el).value, packages: selected ? packages.map((p) => p.id) : undefined },
-        });
+      const request = () => ({
+        kind: 'patch', name: $('input[name=name]', el).value, endpoint_ids: endpointIds, filter,
+        params: { mode: selected ? 'selected' : $('input[name=mode]:checked', el).value, reboot: $('select[name=reboot]', el).value, packages: selected ? packages.map((p) => p.id) : undefined },
       });
+      $('[data-go]', el).addEventListener('click', () => startOrSchedule(el, close, readWhen(), request()));
+      // Say up front what patch rules will leave out.
+      const box = $('#pm-rules', el);
+      let asked = 0;
+      const preview = async () => {
+        const n = ++asked;
+        const r = await post('/api/patches/preview', request()).catch(() => ({}));
+        if (n !== asked) return;
+        box.hidden = !r.left_out && !r.message;
+        box.innerHTML = r.left_out ? `<h3>Left out by patch rules</h3>${leftOutHTML(r.left_out, 5)}` : `<div class="muted">As things stand: ${esc(r.message || '')}.</div>`;
+      };
+      $$('input[name=mode]', el).forEach((x) => x.addEventListener('change', preview));
+      preview();
     },
   });
 }
@@ -970,6 +1057,10 @@ function viewEndpoint(el, id) {
         const pk = ep.updates.filter((u) => st.selected.has(u.id)).map((u) => ({ id: u.id, label: u.name }));
         patchModal({ target: ep.hostname, endpointIds: [id], packages: pk, count: 1 });
       }
+      if (act === 'approve' || act === 'revoke') {
+        const u = ep.updates.find((x) => x.id === e.target.closest('[data-id]').dataset.id);
+        if (u && await setApproval(ep.info.pkg_manager, u.id, u.name, [u.new_version || ''], act === 'approve')) load();
+      }
       if (act === 'delete') {
         if (await confirmModal('Remove endpoint', `Remove <strong>${esc(ep.hostname)}</strong> and its history? If the agent is still installed it will re-enroll as a new endpoint; uninstall it first with <code>ranium-agent uninstall</code>.`, 'Remove', true)) {
           await api('DELETE', `/api/endpoints/${id}`);
@@ -987,6 +1078,9 @@ function viewEndpoint(el, id) {
     const ids = new Set(e.updates.map((u) => u.id));
     [...st.selected].forEach((x) => ids.has(x) || st.selected.delete(x));
     $('#upd-title').textContent = e.update_count ? `Available updates (${e.update_count}${e.security_count ? `, ${e.security_count} security` : ''})` : 'Available updates';
+    const policy = e.update_policy || {};
+    const out = new Set(e.updates.filter((u) => blocked(policy[u.id])).map((u) => u.id)).size;
+    if (out) $('#upd-title').textContent += `, ${out} held or excluded`;
     $('#upd-scan').textContent = e.scanned_at ? `scanned ${ago(e.scanned_at)}` : 'not scanned yet';
     $('#upd-err').innerHTML = e.scan_error ? `<div class="callout" style="margin-bottom:12px"><span><strong>Last scan failed:</strong> ${esc(e.scan_error)}</span></div>` : '';
     const btn = $('[data-act=install-selected]', el);
@@ -998,9 +1092,15 @@ function viewEndpoint(el, id) {
       $('#upd-body').innerHTML = `<tr><td colspan="6"><div class="empty">${e.scanned_at ? '<strong class="good-text">Up to date</strong>No updates available as of the last scan.' : 'Waiting for the first scan…'}</div></td></tr>`;
       return;
     }
+    const why = (u) => {
+      const d = policy[u.id];
+      if (!d) return '';
+      const act = { held: 'approve', approved: 'revoke' }[d.kind];
+      return `<div class="small" style="margin-top:4px">${decisionBadge(d)} <span class="faint">${esc(decisionText(d))}</span>${act ? ` <button class="btn btn-sm btn-row" data-act="${act}" data-id="${esc(u.id)}" type="button">${act === 'approve' ? 'Approve' : 'Withdraw approval'}</button>` : ''}</div>`;
+    };
     $('#upd-body').innerHTML = rows.map((u) => `<tr class="${st.selected.has(u.id) ? 'sel' : ''}">
       <td class="check"><input type="checkbox" data-upd="${esc(u.id)}" ${st.selected.has(u.id) ? 'checked' : ''} aria-label="Select ${esc(u.name)}"></td>
-      <td><strong>${esc(u.name)}</strong>${u.title && u.title !== u.name ? `<div class="faint small">${esc(u.title)}</div>` : ''}</td>
+      <td><strong>${esc(u.name)}</strong>${u.title && u.title !== u.name ? `<div class="faint small">${esc(u.title)}</div>` : ''}${why(u)}</td>
       <td class="mono faint hide-sm">${esc(u.current_version || '–')}</td><td class="mono">${esc(u.new_version || (u.size_bytes ? fmtBytes(u.size_bytes) : '–'))}</td>
       <td class="nowrap">${sevBadge(u.severity, u.security)}</td><td class="faint small hide-sm">${esc(u.repo || '')}</td></tr>`).join('');
   };
@@ -1247,7 +1347,8 @@ function viewInteract(el, actionId) {
 
 // ---------------------------------------------------------------- patches
 function viewPatches(el) {
-  const st = { groups: [], selected: new Set(), q: '', sec: false, pm: '', expanded: new Set() };
+  const st = { groups: [], selected: new Set(), q: '', sec: false, pm: '', rules: '', expanded: new Set() };
+  let rules = [], oldAgents = [];
   el.innerHTML = `<div class="band"><div class="page-head"><h1>Patching</h1><span class="spacer"></span>
       <button class="btn" data-act="scan-all" type="button">Scan all endpoints</button>
       <button class="btn btn-primary" data-act="deploy-all" type="button">Deploy to fleet…</button></div>
@@ -1256,16 +1357,21 @@ function viewPatches(el) {
     <div class="toolbar">
       <input class="search" type="search" placeholder="Search packages, KBs…" id="p-q">
       <select id="p-pm"><option value="">All package managers</option><option>apt</option><option>dnf</option><option>apk</option><option>windows</option></select>
+      <select id="p-rules" aria-label="Patch rules"><option value="">Any rule state</option><option value="held">Held</option><option value="excluded">Excluded</option><option value="approved">Approved</option><option value="free">Not blocked anywhere</option></select>
       <label class="inline"><input type="checkbox" id="p-sec"> Security only</label>
     </div>
     <div class="selbar" id="p-selbar" hidden><strong id="p-seln"></strong>
       <button class="btn btn-sm btn-primary" data-act="deploy-sel" type="button">Deploy selected…</button>
       <button class="btn btn-sm btn-ghost" data-act="clear" type="button" aria-label="Clear selection" title="Clear selection">${icon('close')}</button></div>
     <div class="table-wrap"><table><thead><tr><th class="check"><input type="checkbox" id="p-all" aria-label="Select all"></th><th>Update</th><th class="hide-sm">Platform</th><th>Severity</th><th class="hide-sm">Available version</th><th class="right">Endpoints</th><th class="hide-sm"></th></tr></thead><tbody id="p-body"></tbody></table></div>
+    <section><div class="card-head"><h2>Patch rules</h2><span class="spacer"></span><button class="btn btn-sm" data-act="new-rule" type="button">New rule…</button></div>
+      <div id="r-old"></div>
+      <div class="table-wrap"><table><thead><tr><th>Rule</th><th class="hide-sm">Applies to</th><th class="hide-sm">Note</th><th class="hide-sm">Created</th><th></th></tr></thead><tbody id="r-body"></tbody></table></div></section>
     <section><div class="card-head"><h2>Recent deployments</h2><span class="spacer"></span><a href="#/actions">All actions</a></div>
       <div class="table-wrap"><table><thead><tr><th>Deployment</th><th class="hide-sm">Target</th><th>Started</th><th style="width:34%">Progress</th></tr></thead><tbody id="p-deps"></tbody></table></div></section></div>`;
 
-  const visible = () => st.groups.filter((g) => (!st.sec || g.security) && (!st.pm || g.pkg_manager === st.pm)
+  const byRule = (g, kind) => g.endpoints.filter((e) => e.policy?.kind === kind);
+  const visible = () => st.groups.filter((g) => (!st.sec || g.security) && (!st.rules || (st.rules === 'free' ? !g.endpoints.some((e) => blocked(e.policy)) : byRule(g, st.rules).length)) && (!st.pm || g.pkg_manager === st.pm)
     && (!st.q || `${g.name} ${g.title || ''} ${g.kb || ''}`.toLowerCase().includes(st.q)));
 
   const render = () => {
@@ -1289,16 +1395,35 @@ function viewPatches(el) {
     $('#p-body').innerHTML = rows.slice(0, 500).map((g) => {
       const vers = [...new Set(g.endpoints.map((e) => e.new_version).filter(Boolean))];
       const open = st.expanded.has(g.key);
+      // How many of the endpoints it is blocked on, unless that's all of them.
+      const badges = ['excluded', 'held', 'approved'].map((k) => { const l = byRule(g, k); return decisionBadge(l[0]?.policy, l.length && l.length < g.endpoints.length ? ` on ${l.length} of ${g.endpoints.length}` : ''); }).join(' ');
+      const held = byRule(g, 'held'), approved = byRule(g, 'approved');
       return `<tr class="${st.selected.has(g.key) ? 'sel' : ''}">
         <td class="check"><input type="checkbox" data-sel="${esc(g.key)}" ${st.selected.has(g.key) ? 'checked' : ''} aria-label="Select ${esc(g.name)}"></td>
-        <td><strong>${esc(g.name)}</strong>${g.title && g.title !== g.name ? `<div class="faint small">${esc(g.title)}</div>` : ''}</td>
+        <td><strong>${esc(g.name)}</strong>${g.title && g.title !== g.name ? `<div class="faint small">${esc(g.title)}</div>` : ''}${badges.trim() ? `<div class="small" style="margin-top:4px">${badges}</div>` : ''}</td>
         <td class="muted hide-sm">${esc(g.pkg_manager)}</td>
         <td class="nowrap">${sevBadge(g.severity, g.security)}</td>
         <td class="mono hide-sm">${esc(vers.slice(0, 2).join(', ') || '–')}${vers.length > 2 ? ` +${vers.length - 2}` : ''}</td>
         <td class="right"><button class="btn btn-sm btn-ghost num" data-exp="${esc(g.key)}" type="button" aria-expanded="${open}" aria-label="${g.endpoints.length} endpoints" style="margin:-4px -10px -4px 0">${icon('caret', `caret${open ? ' open' : ''}`)}${g.endpoints.length}</button></td>
-        <td class="right hide-sm"><button class="btn btn-sm btn-row" data-deploy="${esc(g.key)}" type="button">Deploy</button></td></tr>
-        ${open ? `<tr class="expand-row"><td></td><td colspan="6"><div class="chips">${g.endpoints.map((e) => `<a class="chip" href="#/endpoints/${esc(e.id)}" title="${esc(e.current_version || '')} → ${esc(e.new_version || '')}">${esc(e.hostname)}</a>`).join('')}</div></td></tr>` : ''}`;
+        <td class="right nowrap hide-sm">${held.length ? `<button class="btn btn-sm btn-row" data-approve="${esc(g.key)}" type="button">Approve</button>` : approved.length ? `<button class="btn btn-sm btn-row" data-revoke="${esc(g.key)}" type="button">Withdraw approval</button>` : ''}<button class="btn btn-sm btn-row" data-deploy="${esc(g.key)}" type="button">Deploy</button></td></tr>
+        ${open ? `<tr class="expand-row"><td></td><td colspan="6"><div class="chips">${g.endpoints.map((e) => `<a class="chip" href="#/endpoints/${esc(e.id)}" title="${esc(e.current_version || '')} → ${esc(e.new_version || '')}">${esc(e.hostname)}</a>`).join('')}</div>${[...new Set(g.endpoints.filter((e) => e.policy).map((e) => `${decisionText(e.policy)}: ${byRule(g, e.policy.kind).filter((x) => decisionText(x.policy) === decisionText(e.policy)).map((x) => x.hostname).join(', ')}`))].map((t) => `<div class="faint small" style="margin-top:8px">${esc(t)}</div>`).join('')}</td></tr>` : ''}`;
     }).join('') + (rows.length > 500 ? `<tr><td colspan="7" class="faint">Showing 500 of ${rows.length}; refine the filter to see more.</td></tr>` : '');
+  };
+
+  const drawRules = () => {
+    $('#r-old').innerHTML = oldAgents.length ? `<div class="callout" style="margin-bottom:12px"><span><strong>${plural(oldAgents.length, 'endpoint')}</strong> covered by these rules run${oldAgents.length === 1 ? 's' : ''} an agent too old to enforce them, so nothing is installed there: ${oldAgents.slice(0, 10).map((e) => `<a href="#/endpoints/${esc(e.id)}">${esc(e.hostname)}</a>`).join(', ')}${oldAgents.length > 10 ? ` and ${oldAgents.length - 10} more` : ''}. <a href="#/settings">Update the agents</a>.</span></div>` : '';
+    $('#r-body').innerHTML = rules.length ? rules.map((x) => `<tr>
+      <td><strong>${x.kind === 'exclude' ? 'Never install' : `Wait ${plural(x.days, 'day')} before installing`} <span class="mono">${esc(x.pattern)}</span></strong>${x.kind === 'hold' ? `<div class="faint small">Security updates ${x.security_exempt ? 'install without waiting' : 'wait too'}</div>` : ''}</td>
+      <td class="muted hide-sm">${x.tag ? `Tagged ${esc(x.tag)}` : x.os ? `${esc(titleCase(x.os))} endpoints` : 'All endpoints'}</td>
+      <td class="muted hide-sm">${esc(x.note || '')}</td><td class="faint nowrap hide-sm">${ago(x.created_at)}<div class="small">by ${esc(x.created_by)}</div></td>
+      <td class="right nowrap"><button class="btn btn-sm btn-row" data-rule-edit="${x.id}" type="button">Edit</button><button class="btn btn-sm btn-ghost btn-danger" data-rule-del="${x.id}" type="button">Delete</button></td></tr>`).join('')
+      : '<tr><td colspan="5"><div class="empty"><strong>No patch rules</strong>Deployments and schedules install every update they ask for. Add a rule to exclude packages, or to wait some days before installing new updates.</div></td></tr>';
+  };
+  const loadGroups = async () => { const g = await get('/api/patches'); if (el.isConnected) { st.groups = g; render(); } };
+  const loadRules = async () => { const r = await get('/api/patch-rules'); if (el.isConnected) { ({ rules, old_agents: oldAgents } = r); drawRules(); } };
+  const refresh = () => Promise.all([loadGroups(), loadRules()]).catch((e) => toast(e.message, 'error'));
+  const editRule = async (rule) => {
+    try { ruleModal({ rule, endpoints: await get('/api/endpoints'), onDone: refresh }); } catch (e) { toast(e.message, 'error'); }
   };
 
   const deployGroups = (groups) => {
@@ -1311,6 +1436,7 @@ function viewPatches(el) {
 
   $('#p-q').addEventListener('input', (e) => { st.q = e.target.value.toLowerCase(); render(); });
   $('#p-pm').addEventListener('change', (e) => { st.pm = e.target.value; render(); });
+  $('#p-rules').addEventListener('change', (e) => { st.rules = e.target.value; render(); });
   $('#p-sec').addEventListener('change', (e) => { st.sec = e.target.checked; render(); });
   $('#p-all').addEventListener('change', (e) => { visible().forEach((g) => (e.target.checked ? st.selected.add(g.key) : st.selected.delete(g.key))); render(); });
   $('#p-body').addEventListener('change', (e) => { const k = e.target.dataset.sel; if (k) { e.target.checked ? st.selected.add(k) : st.selected.delete(k); render(); } });
@@ -1319,14 +1445,32 @@ function viewPatches(el) {
     if (exp) { st.expanded.has(exp) ? st.expanded.delete(exp) : st.expanded.add(exp); render(); return; }
     const dep = e.target.closest('[data-deploy]')?.dataset.deploy;
     if (dep) { deployGroups(st.groups.filter((g) => g.key === dep)); return; }
+    const appr = e.target.closest('[data-approve],[data-revoke]')?.dataset;
+    if (appr) {
+      const approve = !!appr.approve, g = st.groups.find((x) => x.key === (appr.approve || appr.revoke));
+      const versions = [...new Set(byRule(g, approve ? 'held' : 'approved').map((x) => x.new_version || ''))];
+      if (await setApproval(g.pkg_manager, g.id, g.name, versions, approve)) refresh();
+      return;
+    }
+    const edit = e.target.closest('[data-rule-edit]')?.dataset.ruleEdit;
+    if (edit) { editRule(rules.find((x) => x.id === +edit)); return; }
+    const del = e.target.closest('[data-rule-del]')?.dataset.ruleDel;
+    if (del) {
+      const x = rules.find((y) => y.id === +del);
+      if (!(await confirmModal('Delete patch rule', `Delete “${esc(x.label)}”? Updates it blocks can be installed by the next deployment or schedule, and by deployments still waiting to start.`, 'Delete', true))) return;
+      try { await api('DELETE', `/api/patch-rules/${x.id}`); toast('Rule deleted', 'ok'); } catch (err) { toast(err.message, 'error'); }
+      refresh();
+      return;
+    }
     const act = e.target.closest('[data-act]')?.dataset.act;
+    if (act === 'new-rule') editRule();
     if (act === 'clear') { st.selected.clear(); render(); }
     if (act === 'deploy-sel') deployGroups(st.groups.filter((g) => st.selected.has(g.key)));
     if (act === 'deploy-all') patchModal({ target: 'All endpoints', filter: {} });
     if (act === 'scan-all') createAction({ kind: 'scan', filter: {} });
   });
 
-  const s1 = poller(async () => { st.groups = await get('/api/patches'); render(); }, 15000);
+  const s1 = poller(() => Promise.all([loadGroups(), loadRules()]), 15000);
   const s2 = poller(async () => {
     const deps = await get('/api/actions?kind=patch&limit=8');
     $('#p-deps').innerHTML = deps.length ? deps.map((a) => `<tr class="clickable" data-href="#/actions/${a.id}"><td><a class="name" href="#/actions/${a.id}">${esc(a.name)}</a></td>
@@ -1364,7 +1508,7 @@ function viewAction(el, id) {
         <div id="a-prog"></div></div>
         <div class="body"><dl class="kv facts-kv" id="a-kv"></dl>
         <div class="toolbar"><div class="seg" id="a-filter">${['', 'failed', 'running', 'queued', ...(a.params?.rollout ? ['pending'] : []), 'succeeded'].map((s) => `<button type="button" data-f="${s}" class="${s === filter ? 'on' : ''}">${s ? esc(STATUS_LABEL[s] || titleCase(s)) : 'All'}<b></b></button>`).join('')}</div></div>
-        <div class="table-wrap"><table><thead><tr><th>Endpoint</th><th>Status</th><th class="hide-sm">Started</th><th class="hide-sm">Finished</th><th></th></tr></thead><tbody id="a-jobs"></tbody></table></div></div>`;
+        <div class="table-wrap"><table><thead><tr><th>Endpoint</th><th>Status</th><th class="hide-sm">Started</th><th class="hide-sm">Finished</th><th></th></tr></thead><tbody id="a-jobs"></tbody></table></div><section id="a-left" hidden></section></div>`;
       mounted = true;
       $('#a-cancel').addEventListener('click', async () => {
         if (!(await confirmModal('Cancel action', 'Cancel all jobs that have not started yet? Running jobs will finish.', 'Cancel jobs', true))) return;
@@ -1405,6 +1549,8 @@ function viewAction(el, id) {
       <div class="stat-row" style="margin-top:16px">${['succeeded', 'failed', 'running', 'queued', ...(ro ? ['pending'] : []), 'expired', 'cancelled'].map((s) => `<div class="stat ${c[s] ? '' : 'zero'}"><div class="value">${c[s] || 0}</div><div class="label">${statusPill(s)}</div></div>`).join('')}</div>`;
     $$('#a-filter button').forEach((b) => { $('b', b).textContent = b.dataset.f ? (c[b.dataset.f] || 0) : a.total; });
     $('#a-cancel').hidden = !c.queued && !c.pending;
+    $('#a-left').hidden = !a.left_out;
+    $('#a-left').innerHTML = a.left_out ? `<h2>Left out by patch rules</h2><p class="muted">These were available but not installed by this action.</p>${leftOutHTML(a.left_out)}` : '';
     lastJobs = jobs;
     drawJobs(jobs);
   }, 3000);

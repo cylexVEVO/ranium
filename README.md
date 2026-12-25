@@ -19,6 +19,10 @@ Endpoint monitoring and patch management, in the spirit of Tanium: a central ser
   - Each endpoint gets only the selected updates that apply to it.
   - Endpoints with nothing to install are skipped.
   - apt never removes packages during a deployment. Packages that apt keeps back are upgraded on their own when that is safe. Otherwise the job fails and says why, for example that the upgrade would remove another package or that the package is held.
+- **Patch rules:** keep updates from being installed, by package name with `*` as a wildcard (`postgresql*`) or Windows KB, on the whole fleet, an OS or a tag.
+  - *Never install* excludes matching updates. *Wait before installing* holds them until they are N days old, optionally letting security updates through.
+  - A held version can be approved early. An exclusion always wins over an approval.
+  - Rules apply to every deployment and schedule, in every mode. The Patching and endpoint pages, the deploy dialog and the action page say what is left out and by which rule. See [Patch rules](#patch-rules).
 - **Agent updates:** endpoints whose agent differs from the build the server distributes are flagged. Update them from the endpoint list, an endpoint's page, or Settings. Each agent downloads the new build from the server, checks its SHA-256 and that it starts, replaces itself and restarts.
   - Bulk updates can roll out **in waves** of N endpoints. The next wave starts only when every agent in the current one has checked back in reporting the new build.
   - An agent that isn't back on the new build within 5 minutes counts as a failure, and reaching the failure limit you set halts the rollout, leaving the remaining endpoints on their current agent.
@@ -148,11 +152,40 @@ Copy a webhook from the [brrr](https://brrr.now) app, paste it under **Settings 
 - Tapping a notification opens the console if `--public-url` is set.
 - The server needs outbound HTTPS to `api.brrr.now`. Failed deliveries are retried for about 20 minutes.
 
+## Patch rules
+
+Create rules on the **Patching** page. Without any, deployments install everything they ask for.
+
+**Age.** A hold counts from when any endpoint first reported that version to this server, not from when the vendor published it.
+
+- A newer version starts over, and needs its own approval.
+- Updates already known when a server is upgraded to a version with patch rules count as first seen at the scan that listed them; if several endpoints list one, the oldest of their latest scans counts.
+- A version's age and approval are forgotten once no endpoint has listed it for 30 days, so a failed or empty scan doesn't restart the clock.
+
+**When rules are applied.** Rules are applied when a deployment starts, which for schedules is when they run. When a rule or approval changes, deployments that endpoints haven't picked up yet are checked again:
+
+- Updates that are now blocked are taken out. A job with nothing left to install is cancelled and says why.
+- Deployments of all or security updates also pick up what is no longer blocked. Hand-picked updates that were taken out, and endpoints that were left out or cancelled, are not brought back: deploy again.
+- Installations that are already running are not affected. Changing an endpoint's tags only affects later deployments.
+
+**Enforcement.** The server works out what to leave out, and the agent checks again against a fresh scan just before installing. That covers updates published in the meantime, and excluded or held packages that another update depends on. An update that needs a blocked package is left out too; if you picked it by hand, the job fails and says so. Nothing is changed permanently: no holds, pins or configuration are left on the endpoint, even after a crash.
+
+| | How the agent enforces rules |
+|---|---|
+| apt | Blocked packages get a negative pin in a temporary preferences file used for that run only. It takes precedence over your own pins, which otherwise still apply. |
+| dnf | `--exclude` for that run, with `best=False` so that only what depends on a blocked package is skipped. |
+| apk | apk has no temporary exclusion, so every upgrade is simulated first and updates that would change a blocked package are left out. |
+| Windows | Exactly the update IDs the server allowed are installed. Updates released since the last scan wait for the next deployment. |
+
+- **Agents from before patch rules** can't do this on Linux. If any rule covers such an endpoint, it is left out of patch deployments, and the console says so, until its agent is updated. Windows endpoints work with any agent version.
+- A hold applies to updates of installed packages. A new package that an update brings in as a dependency has no age and is not held, but exclusions do apply to it.
+- Rules only cover what Ranium installs, not updates made by hand or by other tools such as unattended-upgrades.
+
 ## Security notes
 
 - **Use HTTPS in production.** Pass `--tls-cert/--tls-key` or put the server behind a TLS-terminating proxy and set `--public-url https://…` and `--secure-cookies`. Over plain HTTP, agent tokens and console sessions travel in the clear.
 - Agents enroll with a shared token (rotatable in Settings) and then get a per-endpoint credential. Only its SHA-256 hash is stored on the server.
-- The agent runs as root/SYSTEM but only executes a fixed set of job types: scan, patch, reboot and the built-in sensors. **There is no arbitrary command execution.** Package names from the server are validated before being passed to the package manager.
+- The agent runs as root/SYSTEM but only executes a fixed set of job types: scan, patch, reboot and the built-in sensors. **There is no arbitrary command execution.** Package names and patch rule patterns from the server are validated before being passed to the package manager.
 - The console can start a server update but not choose what is installed: the root helper always takes the latest release from the repository `install.sh` was run for, and reads nothing the server wrote.
 - Notifications send hostnames, mount points and action names to brrr. The webhook secret is stored unencrypted in the server's database, and the console never shows it again after it is saved.
 - Console: bcrypt password, HttpOnly SameSite=Strict session cookie, a CSRF header on state-changing requests, login rate limiting, and a strict CSP.
